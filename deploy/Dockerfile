@@ -6,13 +6,8 @@
 #   docker build -f deploy/Dockerfile -t roost:local artifacts/image-context
 #   docker run --rm --gpus all roost:local                       # runs `roost doctor`
 #
-# Out of date: kernels/manifest.toml now pins cuBLASLt 13.8.0.4 (deploy/README.md).
-# Base: nvidia/cuda:13.3.1-runtime-ubuntu24.04, pinned by its multi-platform index digest, read from the Docker Hub registry API
-# on 2026-11-02 (GET registry-1.docker.io/v2/nvidia/cuda/manifests/13.3.1-runtime-ubuntu24.04, Docker-Content-Digest header).
-# Its linux/amd64 config sets CUDA_VERSION=13.3.1 and NV_LIBCUBLAS_VERSION=13.6.0.2-1: the cuBLASLt version kernels/manifest.toml
-# pins ([[external_libraries]] cublaslt 13.6.0.2), which the kernel library links and does not redistribute. The image does
-# carry it, so publishing an image is subject to the decision 5 licence review of the CUDA EULA (deploy/README.md).
-FROM nvidia/cuda:13.3.1-runtime-ubuntu24.04@sha256:63da350831208559df18c7b8f3e0d5d1c984eaa815cdde690aacd6606cd0cb11
+# Docker Hub multi-platform index. The staged checksum binds the Ubuntu amd64 cuBLASLt file to C5.
+FROM nvidia/cuda:13.4.1-runtime-ubuntu24.04@sha256:cdfca8f2adfd99287ebbd4a86b3ad6470425c731aea023ca1d4c653a0d7fec7b
 
 # The runtime image already sets NVIDIA_VISIBLE_DEVICES=all and NVIDIA_DRIVER_CAPABILITIES=compute,utility; utility mounts
 # nvidia-smi and NVML, which `roost doctor` uses. DOTNET_ variables are inert for Native AOT binaries and are not set.
@@ -21,7 +16,9 @@ COPY --chown=root:root SHA256SUMS /opt/roost/SHA256SUMS
 
 # The staged files must be the ones stage-image.sh listed; then the kernel libraries are checked against the manifest by the
 # binary itself (no GPU needed with --no-gpu). A mismatch fails the build.
-RUN cd /opt/roost && sha256sum --check --strict SHA256SUMS \
+COPY cublaslt.sha256 /tmp/cublaslt.sha256
+RUN sha256sum --check --strict /tmp/cublaslt.sha256 \
+    && cd /opt/roost && sha256sum --check --strict SHA256SUMS \
     && /opt/roost/roost doctor --no-gpu --min-free-disk-gib 0 --min-free-memory-gib 0 \
     && useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin roost
 
