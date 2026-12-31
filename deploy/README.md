@@ -30,14 +30,10 @@ accepts any `Host`, so a web page can reach it through DNS rebinding.
 The build checks itself: `sha256sum --check` over the staged files, then `roost doctor --no-gpu`, which compares each kernel
 library's SHA-256 with the manifest's. Either failure fails the build.
 
-**The base image is behind the manifest.** `kernels/manifest.toml` now pins cuBLASLt 13.8.0.4 and the libraries are built with CUDA 13.4, so the image below, with cuBLASLt 13.6.0.2, is out of date and has not run these libraries. Raising it is tracked on #167.
-
-**Base image.** `nvidia/cuda:13.3.1-runtime-ubuntu24.04@sha256:63da350831208559df18c7b8f3e0d5d1c984eaa815cdde690aacd6606cd0cb11`,
-the tag's multi-platform index digest as the Docker Hub registry returned it on 2026-11-02 (`Docker-Content-Digest` of
-`GET /v2/nvidia/cuda/manifests/13.3.1-runtime-ubuntu24.04`). Its linux/amd64 image config sets `CUDA_VERSION=13.3.1` and
-`NV_LIBCUBLAS_VERSION=13.6.0.2-1`, the cuBLASLt version that `kernels/manifest.toml` pins under `[[external_libraries]]`. The
-13.3.0 runtime image ships cuBLAS 13.5.1.27, which is why 13.3.1 is the base. Raising the base changes the digest here, in
-`Dockerfile`, and is checked against the manifest's cuBLASLt pin.
+**Base image.** `nvidia/cuda:13.4.1-runtime-ubuntu24.04@sha256:cdfca8f2adfd99287ebbd4a86b3ad6470425c731aea023ca1d4c653a0d7fec7b`
+uses the multi-platform digest from Docker Hub. The staging script reads the cuBLASLt version and SHA-256 from
+`kernels/manifest.toml`. The Docker build verifies the actual linux/amd64 library against that checksum.
+Image build and packaged GPU execution are pending under #167. This build check does not detect runtime overrides.
 
 **Licence.** The kernel library links cuBLASLt and does not redistribute it; the image does carry it (in NVIDIA's base layers).
 Publishing an image is therefore part of the decision 5 licence review of the CUDA toolkit EULA, which is open. Nothing here
@@ -49,14 +45,14 @@ Acceptance criterion (build plan R-046): under 4 GB. Not measured: no image has 
 
 | Part | Bytes | Source |
 | --- | --- | --- |
-| Base image, linux/amd64, compressed layers | 1,705,907,451 | Sum of `layers[].size` in the registry manifest `sha256:6155abf1…` (amd64 entry of the index above), 2026-11-02 |
+| Base image, linux/amd64, compressed layers | 1,923,929,117 | Docker Hub amd64 entry `sha256:95e471b8…` of the index above |
 | `roost` (Native AOT, linux-x64, Release) | 13,795,048 | One local `dotnet publish -c Release -r linux-x64` on 2026-11-02, symbols in a separate file; zero trim or AOT warnings |
 | Kernel libraries, six SMs | 22,290,048 | Sum of the `bytes` fields in `kernels/manifest.toml` (the R-019 build; a release build has other bytes) |
 | `roost-worker` | not measured | |
 
 The uncompressed size, which the 4 GB criterion is read against here (`docker image inspect --format '{{.Size}}'`), is not
 in the registry manifest and is unknown until a build. The base dominates. A smaller image is possible: `nvidia/cuda:*-base` plus
-the `libcublas-13-3=13.6.0.2-1` package alone would drop NCCL, cuSPARSE, NPP and the other runtime libraries Roost does not
+the `libcublas-13-4=13.8.0.4-1` package alone would drop NCCL, cuSPARSE, NPP and the other runtime libraries Roost does not
 load today. That is a proposal, not done here, because an apt install pins less reproducibly than a digest.
 
 Procedure, once Docker and the staged context exist:

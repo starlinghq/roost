@@ -52,6 +52,14 @@ python3 -I "$root/kernels/tools/record_digests.py" "$kernel_assets" --check \
 rm -rf "$out"
 mkdir -p "$out/publish/roost" "$out/publish/worker" "$out/opt/roost"
 
+# Verify the vendor library supplied by the base image without redistributing it in the context.
+python3 -I - "$manifest" >"$out/cublaslt.sha256" <<'PYTHON'
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    [lib] = [entry for entry in tomllib.load(f)["external_libraries"] if entry["name"] == "cublaslt"]
+print(f"{lib['sha256']}  /usr/local/cuda/targets/x86_64-linux/lib/libcublasLt.so.{lib['version']}")
+PYTHON
+
 # Both executables are Native AOT for linux-x64 (S1, R-062). The worker is published from its own project: the server's
 # publish does not carry it (the generation layer references the runtime project only for packing).
 "$dotnet" publish "$root/src/Starlings.Roost.Server/Starlings.Roost.Server.csproj" -c Release -r linux-x64 \
