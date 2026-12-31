@@ -113,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--wait", type=int, default=3600)
     ap.add_argument("--profile", default="sanitizer")
     ap.add_argument("--goldens", type=Path)
+    ap.add_argument("--tolerances", type=Path, help="op-class tolerances passed to each conformance run")
     ap.add_argument("--variants", help="comma-separated variant ids; default every registered variant")
     ap.add_argument("--commit", help="repository commit recorded in the results")
     ap.add_argument(
@@ -154,6 +155,8 @@ def main(argv: list[str] | None = None) -> int:
             ]
             if args.goldens:
                 command += ["--goldens", str(args.goldens)]
+            if args.tolerances:
+                command += ["--tolerances", str(args.tolerances)]
             if args.commit:
                 command += ["--commit", args.commit]
             code, text = run(lease(args, command), Path(f"{stem}.out"))

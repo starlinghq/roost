@@ -16,7 +16,8 @@ using Starlings.Roost.Worker.Weights;
 // tokens, one per forward), captured per layer in the R-011 layout so that `roost-evidence evaluate-layers` compares it with the
 // transformers fp32 reference. Writes layers/<id>.safetensors, step0/<id>.f32 (log-softmax of the prompt forward), candidate.jsonl
 // (argmax and top-2 margin per forward) and run.json under --out, outside the repository.
-//   usage: capture --ckpt <dir> --lock <lock.toml> --manifest <manifest.toml> --kernels <dir> --reference <reference run dir> --out <dir> [--allow-untested] [--cases a,b]
+//   usage: capture --ckpt <dir> --lock <lock.toml> --manifest <manifest.toml> --kernels <dir> --reference <reference run dir> --out <dir> [--allow-untested] [--cases a,b] [--greedy]
+// --greedy adds a separate free-running decode of the same prompts. It records observations only.
 // Run it through tools/gpu-lease (ordinal 0 is the leased device).
 //
 // Stages are taken from the probe's op records in call order, as R-022's CPU recorder takes them: the Embedding output; every second
@@ -61,7 +62,7 @@ internal static unsafe class CaptureGpu
         }
 
         int maxPrompt = cases.Max(c => c.Prompt.Length);
-        int maxContext = cases.Max(c => c.Prompt.Length + c.Output.Length);
+        int maxContext = cases.Max(c => c.Prompt.Length + Math.Max(c.Output.Length, 24));
         var manifest = KernelManifest.Load(Opt("--manifest"));
         var locked = WeightLock.Load(Opt("--lock")).Get(Weights);
         var model = new ProbedQwen35EagerModel();
@@ -95,6 +96,7 @@ internal static unsafe class CaptureGpu
         Span<byte> resultBuffer = new byte[4096];
         var summaries = new List<string>();
         var digests = new JsonObject();
+        var greedy = new List<string>();
         int failures = 0;
         foreach (var (id, prompt, output) in cases)
         {
@@ -155,6 +157,53 @@ internal static unsafe class CaptureGpu
                 ["margin"] = margins,
                 ["layers_sha256"] = digest,
             }.ToJsonString());
+
+            if (args.Contains("--greedy"))
+            {
+                // R-014 uses 24 new tokens and the Qwen3.5 stop ids in r014-fixtures.toml.
+                // Read each next input from C2, never from the reference or the teacher-forced pass.
+                var generated = new List<int>();
+                for (int step = 0; step < 24; step++)
+                {
+                    int[] ids = step == 0 ? prompt : [generated[^1]];
+                    int offset = step == 0 ? 0 : prompt.Length + step - 1;
+                    int[] blocks = [.. Enumerable.Range(0, (offset + ids.Length + 15) / 16)];
+                    var plan = PlanWriter.Write((ulong)(step + 1), 2, new TestSequence(1, ids, offset, blocks, 0) { MaxNewTokensLeft = (uint)(24 - step) });
+                    var outcome = executor.Execute(plan, resultBuffer);
+                    if (outcome.Fault != FaultClass.None)
+                    {
+                        throw new InvalidDataException($"{id} greedy step {step}: fault {outcome.Fault} code {outcome.ErrorCode}");
+                    }
+
+                    var result = resultBuffer[..outcome.ResultBytes];
+                    var header = MemoryMarshal.Read<StepResultHeader>(result);
+                    var sequence = MemoryMarshal.Read<ResultSequence>(result[(int)header.Sequences.Offset..]);
+                    int token = MemoryMarshal.Read<int>(result[(int)header.TokenIds.Offset..]);
+                    if (header.StepId != (ulong)(step + 1) || sequence.SequenceHandle != 1 || sequence.TokenCount != 1
+                        || token != worker.LastOutput!.Tokens[0])
+                    {
+                        throw new InvalidDataException($"{id} greedy step {step}: inconsistent C2 result");
+                    }
+
+                    generated.Add(token);
+                    if (token is 248044 or 248046)
+                    {
+                        break;
+                    }
+                }
+
+                greedy.Add(new JsonObject
+                {
+                    ["id"] = id,
+                    ["output_ids"] = new JsonArray([.. generated.Select(i => (JsonNode)i)]),
+                    ["finish_reason"] = generated[^1] is 248044 or 248046 ? "eos" : "length",
+                }.ToJsonString());
+            }
+        }
+
+        if (greedy.Count != 0)
+        {
+            File.WriteAllLines(Path.Combine(outDir, "greedy.jsonl"), greedy, LayerCaptureFile.Utf8);
         }
 
         File.WriteAllLines(Path.Combine(outDir, "candidate.jsonl"), summaries, LayerCaptureFile.Utf8);
