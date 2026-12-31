@@ -5,7 +5,7 @@ using Starlings.Roost.Plans;
 namespace Starlings.Roost.Transport;
 
 // Mirrors of kernels/include/roost_worker_shm.h, field for field. These records live in shared memory between the
-// host and worker processes, so no field is a pointer: offsets, indices and handles only (README.md, Contracts).
+// host and worker processes, so no field is a pointer: offsets, indices and handles only (docs/contracts.md).
 
 /// <summary>At offset 0 of the segment. Every _offset is a byte offset from the segment start, aligned to ROOST_SHM_ALIGNMENT. The worker registers the whole segment with cudaHostRegister.</summary>
 /// <remarks>Mirror of <c>RoostSegmentHeader</c> in <c>kernels/include/roost_worker_shm.h</c>.</remarks>

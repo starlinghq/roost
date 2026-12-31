@@ -5,7 +5,7 @@
  * frozen as contract v0 by R-004. Mirrored field for field by Starlings.Roost.Abstractions; the layout tests compare
  * both against tests/Starlings.Roost.Abstractions.Tests/Layout/abi-layout.golden.txt.
  *
- * Rules (the ADR, README.md "Contracts", gives the reasons):
+ * Rules (the ADR, docs/contracts.md, gives the reasons):
  *   - The segment is mapped at different addresses in each process, so no field is a pointer, host or device.
  *     Every reference is a byte offset from the start of the buffer that holds it, an index into a table, or an
  *     opaque handle. Device buffers are named by slot or handle and resolved by the worker.

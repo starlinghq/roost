@@ -1,8 +1,7 @@
 namespace Starlings.Roost;
 
 /// <summary>
-/// The version of the Roost contracts C1 to C9 (build plan section 5; the ADR is the "Contracts" section of
-/// README.md).
+/// The version of the Roost contracts C1 to C9 (build plan section 5; the ADR is docs/contracts.md).
 /// </summary>
 /// <remarks>
 /// Version 1 is the first frozen set, the <c>v0</c> stage of the plan. Version 2 (2026-10-19) adds row strides for the

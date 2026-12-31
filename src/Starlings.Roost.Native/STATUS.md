@@ -26,7 +26,8 @@ These tests skip, with the reason, when the library is not built; CI does not bu
 
 - **Serving.** No contract carries a mask (or a grammar) from the host to the worker: C2 has `grammar_slot` but no mask table,
   the planner (stream G) sets it to -1 and refuses grammar requests, and the eager worker refuses a plan that sets it. Until a
-  stream A contract change, `RoostChatClient` and the server compile response formats and refuse them.
+  stream A contract change, the server refuses structured formats without configuring a grammar compiler. An embedder
+  that sets `RoostChatClientOptions.Grammar` can reach compilation, but the eager worker cannot apply the resulting masks.
 - **Device sampler.** Masks are applied on the CPU path only; the fused sampler takes them in R-042.
 - **Latency.** Not measured here. S10 measured mask p50 17 to 27 us and p99 0.18 to 0.46 ms per token on Qwen3's vocabulary
   (`docs/m0/roost-s10-llguidance-abi.md`); it is to be re-taken against a measured Roost step.

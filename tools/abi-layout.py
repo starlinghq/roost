@@ -203,7 +203,7 @@ def check(update: bool) -> int:
     sys.stdout.writelines(
         difflib.unified_diff(expected.splitlines(keepends=True), actual.splitlines(keepends=True), "golden", "gcc", n=1)
     )
-    print("layout differs from the golden file; a layout change is a contract change (README.md, Contracts)")
+    print("layout differs from the golden file; a layout change is a contract change (docs/contracts.md)")
     return 1
 
 
