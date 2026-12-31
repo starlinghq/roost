@@ -14,7 +14,7 @@ minor = 3
 cuda = "13.4"
 # CUDA 13.x minor-version compatibility floor (decision 17). Hardware runs used drivers 610.57 (to 2026-10-25) and 615.78 (#155).
 min_driver = "580"
-host_compiler = "gcc 16.2.1 (development host, CUDA 13.4.92 build); gcc 13 in the CI container (CUDA 13.3)"
+host_compiler = "gcc 16.2.1 (development host, CUDA 13.4.92 build); gcc 13 in the CI container (CUDA 13.4)"
 
 # One entry per SM the library is built for. An SM without hardware evidence is untested (AGENTS.md).
 [[sm]]
