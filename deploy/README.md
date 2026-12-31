@@ -30,7 +30,7 @@ accepts any `Host`, so a web page can reach it through DNS rebinding.
 The build checks itself: `sha256sum --check` over the staged files, then `roost doctor --no-gpu`, which compares each kernel
 library's SHA-256 with the manifest's. Either failure fails the build.
 
-**Base image.** `nvidia/cuda:13.4.1-runtime-ubuntu24.04@sha256:cdfca8f2adfd99287ebbd4a86b3ad6470425c731aea023ca1d4c653a0d7fec7b`
+**Base image.** `nvidia/cuda:13.4.3-runtime-ubuntu24.04@sha256:f58bd7a0701fae3a2160f22e1d451b77b349bd9ef83dad76f5529aa413c149a8`
 uses the multi-platform digest from Docker Hub. The staging script reads the cuBLASLt version and SHA-256 from
 `kernels/manifest.toml`. The Docker build verifies the actual linux/amd64 library against that checksum.
 Image build and packaged GPU execution are pending under #167. This build check does not detect runtime overrides.
@@ -45,7 +45,7 @@ Acceptance criterion (build plan R-046): under 4 GB. Not measured: no image has 
 
 | Part | Bytes | Source |
 | --- | --- | --- |
-| Base image, linux/amd64, compressed layers | 1,923,929,117 | Docker Hub amd64 entry `sha256:95e471b8…` of the index above |
+| Base image, linux/amd64, compressed layers | 1,952,995,320 | Docker Hub amd64 entry `sha256:7ccd725e…` of the index above |
 | `roost` (Native AOT, linux-x64, Release) | 13,795,048 | One local `dotnet publish -c Release -r linux-x64` on 2026-11-02, symbols in a separate file; zero trim or AOT warnings |
 | Kernel libraries, six SMs | 22,290,048 | Sum of the `bytes` fields in `kernels/manifest.toml` (the R-019 build; a release build has other bytes) |
 | `roost-worker` | not measured | |

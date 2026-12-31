@@ -7,7 +7,7 @@
 #   docker run --rm --gpus all roost:local                       # runs `roost doctor`
 #
 # Docker Hub multi-platform index. The staged checksum binds the Ubuntu amd64 cuBLASLt file to C5.
-FROM nvidia/cuda:13.4.1-runtime-ubuntu24.04@sha256:cdfca8f2adfd99287ebbd4a86b3ad6470425c731aea023ca1d4c653a0d7fec7b
+FROM nvidia/cuda:13.4.3-runtime-ubuntu24.04@sha256:f58bd7a0701fae3a2160f22e1d451b77b349bd9ef83dad76f5529aa413c149a8
 
 # The runtime image already sets NVIDIA_VISIBLE_DEVICES=all and NVIDIA_DRIVER_CAPABILITIES=compute,utility; utility mounts
 # nvidia-smi and NVML, which `roost doctor` uses. DOTNET_ variables are inert for Native AOT binaries and are not set.
