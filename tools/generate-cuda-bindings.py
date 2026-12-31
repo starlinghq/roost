@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generates the CUDA bindings of Starlings.Roost.Cuda from the CUDA toolkit's own headers (R-023).
 
-The bindings cover the CUDA runtime, the CUDA driver, cuBLASLt and NVML, from the headers of the pinned CUDA 13.3
+The bindings cover the CUDA runtime, the CUDA driver, cuBLASLt and NVML, from the headers of the pinned CUDA 13.4
 toolkit. They follow the pattern of starling's tools/generate-ffmpeg-bindings.py and bind only what Roost calls: the
 functions, struct fields and constants declared in SPEC below. The S1 spike's hand-written subset
 (spikes/s1-aot-cuda/app/Cuda.cs) is the starting list. Nothing about the C API is written by hand into the C# code;
@@ -44,21 +44,21 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "src/Starlings.Roost.Cuda/CudaNative.g.cs"
 NAMESPACE = "Starlings.Roost.Cuda"
 
-# The toolkit the committed bindings were generated from: CUDA 13.3 (nvcc 13.3.73) as installed under /opt/cuda on the
-# development host. The version macros and the SHA-256 of the top-level headers are checked before anything is
+# The toolkit the committed bindings were generated from: CUDA 13.4 (nvcc 13.4.92) from NVIDIA Ubuntu 24.04
+# development packages. The version macros and the SHA-256 of the top-level headers are checked before anything is
 # generated.
-SOURCE = "CUDA Toolkit 13.3 (nvcc 13.3.73), include/ of the development host installation"
+SOURCE = "CUDA Toolkit 13.4 (nvcc 13.4.92), NVIDIA Ubuntu 24.04 headers"
 EXPECTED_VERSIONS = {
-    "CUDA_VERSION": 13030,
-    "CUDART_VERSION": 13030,
+    "CUDA_VERSION": 13040,
+    "CUDART_VERSION": 13040,
     "CUBLAS_VER_MAJOR": 13,
     "NVML_API_VERSION": 13,
 }
 PINNED_HEADERS = {
-    "cuda.h": "31df84e16179b6d97db4b3c0bae7697392a370b41983f4a8962f0e5a8069b577",
-    "cuda_runtime_api.h": "a848e416776a49904e8bace4bd377c0c5b379461e6bb2fb8accb7e6162c3a96d",
-    "cublasLt.h": "36e8db9e46c95af62bfcd796aa6091d6922adb592a219f6a30957e3cd5ead495",
-    "nvml.h": "31a26e3ce6f0b98a76cea38a3cf28aa112a20cfb37e9057786c768712d6a487f",
+    "cuda.h": "7a79d67ca888061b1dfbe4739b51ad64f85a2f3ad874947ce09b2c635b4c7072",
+    "cuda_runtime_api.h": "2c6732345e9662d91733f5e45fa9c76c955640ef02c4bf17ceb7f1bcc209d3de",
+    "cublasLt.h": "95268583832b0da6daaa7a7fb2c4d6c560d15e5fe5ea77f3f4ff715125452ab4",
+    "nvml.h": "c9b494b7c8015b6ae7aca62b2ce98e6b13f3277a2bec80de528371e725d54012",
 }
 
 HEADERS = ["cuda_runtime_api.h", "cuda.h", "cublasLt.h", "nvml.h"]
@@ -437,12 +437,12 @@ def check_pins(include: Path) -> None:
     for header, digest in PINNED_HEADERS.items():
         path = include / header
         if not path.is_file():
-            raise SystemExit(f"{path} not found; pass the include directory of the CUDA 13.3 toolkit")
+            raise SystemExit(f"{path} not found; pass the include directory of the CUDA 13.4 toolkit")
         actual = hashlib.sha256(path.read_bytes()).hexdigest()
         if actual != digest:
             raise SystemExit(
                 f"{header} is not the pinned header (sha256 {actual}, pinned {digest}); "
-                "the bindings are pinned to CUDA 13.3 (nvcc 13.3.73)"
+                "the bindings are pinned to CUDA 13.4 (nvcc 13.4.92)"
             )
 
 
@@ -588,7 +588,7 @@ def main() -> int:
         "--include",
         type=Path,
         default=Path(os.environ.get("ROOST_CUDA_INCLUDE", "/opt/cuda/include")),
-        help="include directory of the CUDA 13.3 toolkit (default: $ROOST_CUDA_INCLUDE or /opt/cuda/include)",
+        help="include directory of the CUDA 13.4 toolkit (default: $ROOST_CUDA_INCLUDE or /opt/cuda/include)",
     )
     parser.add_argument("--check", action="store_true", help="fail if the committed file differs")
     args = parser.parse_args()

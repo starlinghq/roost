@@ -1,13 +1,14 @@
 """Tests for tools/generate-cuda-bindings.py (R-023).
 
-The toolkit-independent tests check the binding spec itself; the drift test needs the pinned CUDA 13.3 headers and a C
-compiler, and is skipped where they are absent (CI has no toolkit).
+The toolkit-independent tests check the binding spec itself; the drift test needs the pinned CUDA 13.4 headers and a C
+compiler, and is skipped where they are absent (the kernels job checks them).
 """
 
 from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -28,7 +29,7 @@ def load():
 
 
 gen = load()
-INCLUDE = Path("/opt/cuda/include")
+INCLUDE = Path(os.environ.get("ROOST_CUDA_INCLUDE", "/opt/cuda/include"))
 
 
 def test_every_function_parses_and_maps_to_a_csharp_type():
@@ -98,12 +99,9 @@ def test_a_different_header_is_refused(tmp_path):
 
 @pytest.mark.skipif(
     not (INCLUDE / "cuda.h").is_file() or shutil.which("cc") is None,
-    reason="needs the CUDA 13.3 toolkit headers under /opt/cuda/include and a C compiler",
+    reason="needs the CUDA 13.4 toolkit headers and a C compiler",
 )
 def test_committed_bindings_match_the_headers(capsys):
-    try:
-        gen.check_pins(INCLUDE)
-    except SystemExit as e:
-        pytest.skip(f"installed toolkit is not the pinned one: {e}")
+    gen.check_pins(INCLUDE)
     facts = gen.run_probes(INCLUDE)
     assert gen.OUT.read_text() == gen.render(facts)
