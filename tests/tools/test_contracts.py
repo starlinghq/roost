@@ -174,3 +174,14 @@ def test_program_mentions_every_struct_and_field():
 @pytest.mark.skipif(shutil.which("gcc") is None, reason="gcc not installed")
 def test_golden_matches_gcc():
     assert layout_tool.check(update=False) == 0
+
+
+def test_stale_contract_version(example):
+    errors = mutate(example, lambda m: m.update(contract_version=m["contract_version"] - 1))
+    assert any("ContractVersion.Current" in error for error in errors)
+
+
+def test_nvcc_mismatch(monkeypatch, capsys):
+    monkeypatch.setattr(manifest_tool.subprocess, "check_output", lambda *a, **kw: "release 12.1, V12.1.0")
+    assert manifest_tool.main(["--check-nvcc"]) == 1
+    assert "$.toolkit.cuda" in capsys.readouterr().out
