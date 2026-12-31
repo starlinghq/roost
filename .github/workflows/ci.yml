@@ -103,13 +103,13 @@ jobs:
   # Kernel library (R-016): the manifest validates, a pin change carries its provenance files, and the library compiles
   # for every SM in kernels/manifest.toml (80, 86, 89, 90, 100, 120) inside a CUDA container pinned by digest. Build
   # only: the runners have no GPU, so every SM but the one that ran locally stays untested. The container is CUDA
-  # 13.3.0 on Ubuntu 24.04; its digest is the multi-architecture index digest. MSVC: GitHub-hosted Windows runners
+  # 13.4.3 on Ubuntu 24.04; its digest is the multi-architecture index digest. MSVC: GitHub-hosted Windows runners
   # ship no CUDA toolkit, so the MSVC kernel build is not done (kernels/README.md).
   kernels:
     name: kernels (build every SM, provenance)
     runs-on: ubuntu-latest
     container:
-      image: nvidia/cuda:13.3.0-devel-ubuntu24.04@sha256:ef2203909e80b8b976cfc672f7e2ae2b00bc0e25c404ee86d89e10a3802f1c52
+      image: nvidia/cuda:13.4.3-devel-ubuntu24.04@sha256:5626a7d0ecafe3e7c115a452f6b05f20f214f8509346196a7835b205dc5b7fd9
     steps:
       - name: Tools
         run: |
@@ -121,7 +121,8 @@ jobs:
       - name: Manifest validates (C5)
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          python3 -I tools/validate-kernel-manifest.py
+          python3 -I tools/validate-kernel-manifest.py --check-nvcc
+          python3 -I tools/generate-cuda-bindings.py --include /usr/local/cuda/include --check
       - name: Provenance (a SHA bump needs PROVENANCE.md and THIRD-PARTY-NOTICES.md)
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}

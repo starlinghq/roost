@@ -17,8 +17,10 @@ minimum, maximum, local $ref) and then checks what a schema cannot:
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -115,6 +117,10 @@ def header_ops_and_abi(header: Path = HEADER) -> tuple[set[str], int, int]:
 
 def semantic_errors(manifest: dict, header: Path = HEADER) -> list[str]:
     errors: list[str] = []
+    contract = ROOT / "src/Starlings.Roost.Abstractions/ContractVersion.cs"
+    current = re.findall(r"^\s*public const int Current = (\d+);", contract.read_text(encoding="utf-8"), re.MULTILINE)
+    if len(current) != 1 or manifest.get("contract_version") != int(current[0]):
+        errors.append(f"$.contract_version: expected exactly one matching ContractVersion.Current, found {current}")
     known_ops, abi_major, abi_minor = header_ops_and_abi(header)
     abi = manifest.get("abi", {})
     if abi.get("major") != abi_major:
@@ -173,14 +179,22 @@ def check(manifest: dict, schema_path: Path = SCHEMA, header: Path = HEADER) -> 
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
-    path = Path(args[0]) if args else DEFAULT_MANIFEST
+    parser = argparse.ArgumentParser()
+    parser.add_argument("path", nargs="?", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument("--check-nvcc", action="store_true")
+    args = parser.parse_args(argv)
+    path = args.path
     if not path.exists():
         print(f"{path}: not found (kernels/manifest.toml lands with R-016)")
         return 1
     with path.open("rb") as handle:
         manifest = tomllib.load(handle)
     errors = check(manifest)
+    if not errors and args.check_nvcc:
+        output = subprocess.check_output(["nvcc", "--version"], text=True)
+        release = re.search(r"release (\d+\.\d+),", output)
+        if not release or release[1] != manifest["toolkit"]["cuda"]:
+            errors.append(f"$.toolkit.cuda: expected {manifest['toolkit']['cuda']}, got {output.strip()}")
     for error in errors:
         print(f"{path}: {error}")
     if not errors:
