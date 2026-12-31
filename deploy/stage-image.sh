@@ -62,9 +62,13 @@ PYTHON
 
 # Both executables are Native AOT for linux-x64 (S1, R-062). The worker is published from its own project: the server's
 # publish does not carry it (the generation layer references the runtime project only for packing).
-"$dotnet" publish "$root/src/Starlings.Roost.Server/Starlings.Roost.Server.csproj" -c Release -r linux-x64 \
+# Both entry projects already declare linux-x64. Passing -r during restore also adds the RID to library
+# references whose locks are portable, causing NU1004. Select the RID only at publish time.
+"$dotnet" restore "$root/src/Starlings.Roost.Server/Starlings.Roost.Server.csproj" --locked-mode
+"$dotnet" publish "$root/src/Starlings.Roost.Server/Starlings.Roost.Server.csproj" -c Release -r linux-x64 --no-restore \
     -o "$out/publish/roost" -p:DebugType=none
-"$dotnet" publish "$root/src/Starlings.Roost.Worker.Runtime/Starlings.Roost.Worker.Runtime.csproj" -c Release -r linux-x64 \
+"$dotnet" restore "$root/src/Starlings.Roost.Worker.Runtime/Starlings.Roost.Worker.Runtime.csproj" --locked-mode
+"$dotnet" publish "$root/src/Starlings.Roost.Worker.Runtime/Starlings.Roost.Worker.Runtime.csproj" -c Release -r linux-x64 --no-restore \
     --self-contained -o "$out/publish/worker" -p:DebugType=none
 
 install -m 0755 "$out/publish/roost/roost" "$out/opt/roost/roost"
