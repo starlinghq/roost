@@ -4,8 +4,7 @@
  * ABI major 1, minor 3. Frozen as contract v0 by R-004 (1.0); 1.1 adds RoostGatedDeltaRuleParams with row strides for
  * q, k and v (2026-10-19); 1.2 adds the Qwen3.5 gating ops (GatedDeltaRuleGates, GatedRmsNorm, SigmoidMul) and the params
  * of CausalConv1d, RecurrentStateCopy and RecurrentStateSnapshot (contract version 3); 1.3 appends penalties, stop flags,
- * top-k logprobs and the math mode to RoostSampleParams (contract version 4, R-042). The ADR is the "Contracts" section
- * of README.md.
+ * top-k logprobs and the math mode to RoostSampleParams (contract version 4, R-042). The ADR is docs/contracts.md.
  *
  * Rules (the ADR gives the reasons):
  *   - Fixed-width integer types, float, double and pointers only. No size_t, long, bool, enum-typed fields or POSIX

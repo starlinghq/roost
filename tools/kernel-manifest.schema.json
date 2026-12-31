@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/starlinghq/roost/blob/main/tools/kernel-manifest.schema.json",
   "title": "Roost kernel manifest (contract C5)",
-  "description": "Schema of kernels/manifest.toml, frozen as contract v0 by R-004 (README.md, Contracts). Stream C writes the manifest; stream D (what to test), stream F (startup check), the release workflow and the provenance check read it. The model compiler never reads it. Validated by tools/validate-kernel-manifest.py.",
+  "description": "Schema of kernels/manifest.toml, frozen as contract v0 by R-004 (docs/contracts.md). Stream C writes the manifest; stream D (what to test), stream F (startup check), the release workflow and the provenance check read it. The model compiler never reads it. Validated by tools/validate-kernel-manifest.py.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "contract_version", "abi", "toolkit", "sm", "upstreams", "ops"],

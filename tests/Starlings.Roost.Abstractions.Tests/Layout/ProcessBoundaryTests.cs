@@ -7,7 +7,7 @@ namespace Starlings.Roost.Tests.Layout;
 
 /// <summary>
 /// C2 and the C8 segment records live in shared memory mapped at different addresses in the host and the worker,
-/// so no field may be a host or device pointer (README.md, Contracts, check 2). DeviceSpan is worker-side only.
+/// so no field may be a host or device pointer (docs/contracts.md, check 2). DeviceSpan is worker-side only.
 /// </summary>
 public sealed class ProcessBoundaryTests
 {

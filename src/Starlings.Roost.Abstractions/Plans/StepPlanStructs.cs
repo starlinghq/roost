@@ -4,7 +4,7 @@ using Starlings.Roost.Abi;
 namespace Starlings.Roost.Plans;
 
 // Mirrors of kernels/include/roost_worker_shm.h, field for field. These records live in shared memory between the
-// host and worker processes, so no field is a pointer: offsets, indices and handles only (README.md, Contracts).
+// host and worker processes, so no field is a pointer: offsets, indices and handles only (docs/contracts.md).
 
 /// <summary>A table in the same buffer: byte offset from the buffer start, entry count, bytes per entry.</summary>
 /// <remarks>Mirror of <c>RoostTableRef</c> in <c>kernels/include/roost_worker_shm.h</c>.</remarks>
