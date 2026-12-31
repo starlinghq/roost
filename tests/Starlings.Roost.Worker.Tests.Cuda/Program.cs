@@ -103,6 +103,7 @@ internal static unsafe class Check
         catch (WeightLoadException e)
         {
             Console.WriteLine($"refused: {e.Error.CodeName}: {e.Message}");
+            Expect(e.Error.CodeName == "asset_mismatch", "name is asset_mismatch");
             Expect(e.Error.Code == RoostErrorCode.AssetMismatch, "code is AssetMismatch");
             try
             {

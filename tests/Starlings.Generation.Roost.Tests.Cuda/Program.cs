@@ -6,6 +6,7 @@ using Starlings.Generation.Roost;
 using Starlings.Roost.Generation;
 using Starlings.Roost.Kernels;
 using Starlings.Roost.Models.Qwen35;
+using Starlings.Roost.Requests;
 using Starlings.Roost.Worker.Eager;
 using Starlings.Roost.Worker.Qwen35;
 using Starlings.Roost.Worker.Weights;
@@ -94,6 +95,19 @@ await using var client = await RoostChatClient.StartAsync(new RoostChatClientOpt
         : new RoostWorkerOptions { Command = WorkerCommand.ForCurrentProcess([.. args]) },
 });
 Console.WriteLine($"worker ready in {clock.Elapsed.TotalSeconds:F1} s; context {profile.ContextTokens} tokens; worker {(args.Contains("--worker-exe") ? "packaged " + Opt("--worker-exe") : "this executable")}");
+
+// The eager executor has no IWeightLifecycle. Exercise C8 before checking chat on the same worker.
+try
+{
+    await client.SleepAsync();
+    Console.WriteLine("FAIL: the eager worker accepted sleep");
+    return 1;
+}
+catch (RoostChatException e) when (e.Error.Code == RoostErrorCode.ProfileUnsupported
+    && e.Error.CodeName == "profile_unsupported" && !client.IsSleeping)
+{
+    Console.WriteLine($"sleep refused: {e.Error.CodeName}, worker awake");
+}
 
 string[] prompts =
 [
