@@ -28,6 +28,15 @@ internal static class MixerTests
             gpu.Upload<float>(src, x);
             var actual = Evaluate(true);
             var reference = Evaluate(false);
+            if (!down)
+            {
+                var window = Evaluate(false, window: true);
+                if (!window.Main.AsSpan(0, 4 * n).SequenceEqual(reference.Main.AsSpan(0, 4 * n)))
+                {
+                    throw new InvalidDataException("Four-row mixer mismatch.");
+                }
+            }
+
             double diff = 0, sum = 0;
             for (int i = 0; i < Rows * n; ++i)
             {
@@ -57,7 +66,7 @@ internal static class MixerTests
                 return w;
             }
 
-            (float[] Main, float[] Extra) Evaluate(bool tiles)
+            (float[] Main, float[] Extra) Evaluate(bool tiles, bool window = false)
             {
                 float[] main = new float[(Rows + 1) * n], extra = new float[(Rows + 1) * 4];
                 Array.Fill(main, float.NaN);
@@ -66,15 +75,16 @@ internal static class MixerTests
                 var other = gpu.Allocate((ulong)extra.Length, DType.F32);
                 gpu.Upload<float>(result, main);
                 gpu.Upload<float>(other, extra);
+                int count = window ? 4 : Rows;
                 var step = new Qwen4.Step
                 {
-                    A = src.Address, B = weights.Address, C = result.Address, D = injection.Address, E = other.Address, T = Rows,
+                    A = src.Address, B = weights.Address, C = result.Address, D = injection.Address, E = other.Address, T = count,
                 };
-                gpu.Enqueue(gpu.Lookup((tiles ? "wmma_" : "mix_") + suffix),
-                    tiles ? (down ? 3u : 64u) : (down ? 33u : 1024u), tiles ? (Rows + 15) / 16u : Rows, step);
+                gpu.Enqueue(gpu.Lookup(window ? "mix_up4" : (tiles ? "wmma_" : "mix_") + suffix),
+                    tiles ? (down ? 3u : 64u) : (down ? 33u : 1024u), window ? 1u : tiles ? (Rows + 15) / 16u : Rows, step);
                 gpu.Download<float>(result, main);
                 gpu.Download<float>(other, extra);
-                if (!main.Skip(Rows * n).All(float.IsNaN) || !extra.Skip(Rows * 4).All(float.IsNaN)
+                if (!main.Skip(count * n).All(float.IsNaN) || !extra.Skip(Rows * 4).All(float.IsNaN)
                     || (down && !extra.Take(Rows * 4).All(float.IsFinite)))
                 {
                     throw new InvalidDataException("Mixer tail or injection mismatch.");

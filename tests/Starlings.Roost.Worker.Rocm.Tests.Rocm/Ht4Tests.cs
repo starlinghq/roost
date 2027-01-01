@@ -102,6 +102,15 @@ internal static class Ht4Tests
     {
         using var file = new HgnFile(checkpoint);
         var table = Codebook();
+        var decoded = gpu.Allocate((ulong)table.Length, DType.F32);
+        var actual = new float[table.Length];
+        gpu.Enqueue(gpu.Lookup("ht4_codebook"), 256, 1, decoded.Address);
+        gpu.Download<float>(decoded, actual);
+        if (!MemoryMarshal.AsBytes(table.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(actual.AsSpan())))
+        {
+            throw new InvalidDataException("Device pk16 decoder disagrees with the reference codebook.");
+        }
+
         Console.WriteLine($"gfx1151 GPU: {gpu.DeviceName}, {file.Count} tensors, pk16 table digest verified");
         foreach (string name in new[]
         {

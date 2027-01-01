@@ -74,6 +74,31 @@ extern "C" __global__ void mix_down(Step p) {
     }
 }
 
+// Apply the same four groups of 64 Q8 weights to four verifier rows.
+// Each row keeps the scalar kernel's column and wave reduction order.
+extern "C" __global__ void mix_up4(Step p) {
+    const unsigned row = ix() >> 5, lane = threadIdx.x & 31;
+    const unsigned char* w = reinterpret_cast<const unsigned char*>(p.b) + row*272;
+    const _Float16* dm = reinterpret_cast<const _Float16*>(w + 256);
+    float sum[4] = {};
+    #pragma unroll
+    for (unsigned start = 0; start < 256; start += 64) {
+        unsigned j = start + 2*lane;
+        float m = dm[start/32 + 1], d = dm[start/32];
+        float a = fmaf(float(w[j]), d, m), b = fmaf(float(w[j+1]), d, m);
+        #pragma unroll
+        for (unsigned t = 0; t < 4; ++t) {
+            sum[t] = fmaf(p.a[t*256 + j], a, sum[t]);
+            sum[t] = fmaf(p.a[t*256 + j+1], b, sum[t]);
+        }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < 4; ++t) {
+        float v = wave_sum(sum[t]);
+        if (lane == 0) p.c[t*8192 + row] = v;
+    }
+}
+
 extern "C" __global__ void mix_up(Step p) {
     p.a += blockIdx.y * 256;
     p.c += blockIdx.y * 8192;
