@@ -8,6 +8,7 @@ internal readonly record struct Ht4Matrix(DeviceSpan Packed, DeviceSpan Left, De
 
 internal sealed unsafe partial class HipSession
 {
+    private readonly nint _deltaInputs, _deltaRotate;
     private readonly nint _htIn, _htScatter;
     private readonly nint[] _htJoint;
     private readonly nint _htDot;
@@ -168,6 +169,45 @@ internal sealed unsafe partial class HipSession
         Enqueue(_htJoint[rows - 2], 8, 8, packet);
         Enqueue(_htShared, (uint)(rows + 1) / 2, 1, packet);
         ProjectCore(sharedDown, default, sharedOutput, shared, partial, 4, default, 1, rows, default, false, consume: true);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct DeltaInputs
+    {
+        internal nint Qkv, Filter, History, Gate, Mixed, Decay, Beta, ProjectionA, ProjectionB, Bias, LogA;
+        internal int Position;
+    }
+
+    internal void PrepareDelta(DeltaInputs inputs, int rows)
+    {
+        CheckOwner();
+        if (rows is < 2 or > Qwen4.VerifyRows || inputs.Position < 0 || inputs.Position > Qwen4.Capacity - rows)
+        {
+            throw new ArgumentException("Expected a bounded DeltaNet verification window.");
+        }
+
+        Enqueue(_deltaInputs, 72, (uint)rows, inputs);
+    }
+
+    internal void DeltaOutput(in Ht4Matrix matrix, DeviceSpan values, DeviceSpan norm, DeviceSpan z,
+        DeviceSpan rotated, DeviceSpan partial, DeviceSpan result, int rows)
+    {
+        CheckOwner();
+        if (matrix is not { GateUp: false, Experts: 1, N: 2048, K: 4096 } || rows is < 2 or > Qwen4.VerifyRows)
+        {
+            throw new ArgumentException("Expected the DeltaNet output projection.");
+        }
+
+        Need(values, DType.F32, (ulong)rows * 4096);
+        Need(norm, DType.U8, 128 * 2);
+        Need(z, DType.F32, (ulong)rows * 4096);
+        Need(rotated, DType.F32, (ulong)rows * 4096);
+        Need(matrix.Left, DType.U8, 4096 * 2);
+        Enqueue(_deltaRotate, 32, (uint)rows, new Qwen4.Step
+        {
+            A = values.Address, B = norm.Address, C = rotated.Address, D = z.Address, E = matrix.Left.Address, X = 128,
+        });
+        ProjectCore(matrix, default, result, rotated, partial, 8, default, 1, rows, default, false, consume: true);
     }
 
     private void ProjectCore(in Ht4Matrix matrix, DeviceSpan input, DeviceSpan output, DeviceSpan rotated,

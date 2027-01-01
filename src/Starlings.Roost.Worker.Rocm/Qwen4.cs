@@ -373,19 +373,35 @@ internal sealed partial class Qwen4 : IDisposable
         {
             _gpu.ProjectTogether(_mixed, _rotated, _partial, _rows,
                 _matrices[p + "in_proj_qkv"], _qkv, _matrices[p + "in_proj_z"], _z);
+            _gpu.PrepareDelta(new HipSession.DeltaInputs
+            {
+                Qkv = _qkv.Address, Filter = _weights[p + "conv1d.weight"].Address, History = _history[i].Address,
+                Gate = _gate.Address, Mixed = _mixed.Address, Decay = _a.Address, Beta = _b.Address,
+                ProjectionA = _weights[p + "in_proj_a.weight"].Address, ProjectionB = _weights[p + "in_proj_b.weight"].Address,
+                Bias = _weights[p + "dt_bias"].Address, LogA = _weights[p + "A_log"].Address, Position = _position,
+            }, _rows);
         }
         else
         {
             Project(p + "in_proj_qkv", _mixed, _qkv);
             Project(p + "in_proj_z", _mixed, _z);
+            Run("small", 8, _mixed, _weights[p + "in_proj_a.weight"], _a, _weights[p + "in_proj_b.weight"], _b);
+            Run("conv", 32, _qkv, _weights[p + "conv1d.weight"], _history[i], _gate, x: _position, y: 1, recurrent: true);
+            Run("delta_prepare", 32, _gate, _a, _b, _weights[p + "dt_bias"], _weights[p + "A_log"]);
         }
-        Run("small", 8, _mixed, _weights[p + "in_proj_a.weight"], _a, _weights[p + "in_proj_b.weight"], _b);
-        Run("conv", 32, _qkv, _weights[p + "conv1d.weight"], _history[i], _gate, x: _position, y: 1, recurrent: true);
-        Run("delta_prepare", 32, _gate, _a, _b, _weights[p + "dt_bias"], _weights[p + "A_log"]);
+
         Run("delta_update", 512, _gate, _a, _b, _state[i], _values, x: _position,
             y: _stateSlot, recurrent: true, z: _verifying ? 1 : 0);
-        Run("grouped_norm", 32, _values, _weights[p + "norm.weight"], _normalized, _z, x: 128, y: 1);
-        Project(p + "out_proj", _normalized, _result);
+        if (Join)
+        {
+            _gpu.DeltaOutput(_matrices[p + "out_proj"], _values, _weights[p + "norm.weight"], _z,
+                _rotated, _partial, _result, _rows);
+        }
+        else
+        {
+            Run("grouped_norm", 32, _values, _weights[p + "norm.weight"], _normalized, _z, x: 128, y: 1);
+            Project(p + "out_proj", _normalized, _result);
+        }
     }
 
     private void Attention(string p, int i, bool cacheOnly = false)

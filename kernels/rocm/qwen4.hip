@@ -288,6 +288,89 @@ extern "C" __global__ void delta_prepare(Step p) {
     }
 }
 
+// The verification window plus its three history positions fits in the
+// 16-entry ring. Within this window read predecessors from qkv directly.
+// Only the prefix from the previous step comes from the ring, so all rows
+// can advance concurrently without observing each other's stores.
+struct DeltaInputs {
+    const float *qkv, *filter;
+    float *history, *gate;
+    const float *mixed;
+    float *decay, *beta;
+    const float *proj_a, *proj_b, *bias, *log_a;
+    unsigned position;
+};
+static_assert(sizeof(DeltaInputs) == 96);
+
+extern "C" __global__ void delta_inputs(DeltaInputs p) {
+    unsigned row = blockIdx.y, block = blockIdx.x, i = threadIdx.x;
+    if (block >= 64) {
+        unsigned lane = i&31, ch = (block-64)*8 + i/32, head = ch%32;
+        float sum = 0.f;
+        #pragma unroll 16
+        for (unsigned j = lane; j < 2048; j += 32) {
+            float w = q4c(ch < 32 ? p.proj_a : p.proj_b, head*2048+j, 65536);
+            sum = fmaf(p.mixed[row*2048+j],w,sum);
+        }
+        sum = wave_sum(sum);
+        if (!lane) {
+            if (ch<32) {
+                float a = sum + bf(p.bias, head);
+                float dt = fmaxf(a,0.f) + log1pf(expf(-fabsf(a)));
+                p.decay[row*512 + head] = expf(-expf(bf(p.log_a,head))*dt);
+            } else p.beta[row*512 + head] = sigmoid(sum);
+        }
+        return;
+    }
+    unsigned col = block*128 + i, pos = p.position + row;
+    float x = 0.f;
+    if (i<128) {
+        float v = p.qkv[row*8192+col];
+        float sum = v * bf(p.filter,col*4+3);
+        #pragma unroll
+        for (unsigned lag = 1; lag<=3; ++lag) {
+            if (pos>=lag) {
+                float a = row>=lag ? p.qkv[(row-lag)*8192+col] : p.history[((pos-lag)%16)*8192+col];
+                sum += a * bf(p.filter,col*4+3-lag);
+            }
+        }
+        p.history[(pos%16)*8192+col] = v;
+        x = silu(sum);
+    }
+    if (block<32) {
+        __shared__ float s[8];
+        float inv = rsqrtf(block_sum(x*x,s)+1e-6f);
+        x = x*inv*(block<16 ? 0.08838834764831844f : 1.f);
+    }
+    if (i<128) p.gate[row*8192+col] = x;
+}
+
+// Retain the scalar grouped_norm loop even for the 128-value head. A
+// direct square in the reduction can change FP32 rounding. After applying
+// the gate and left scale, one wave rotates the complete head into H128.
+extern "C" __global__ void delta_rotate(Step p) {
+    unsigned i = threadIdx.x, col = blockIdx.x*128, off = blockIdx.y*4096 + col;
+    __shared__ float sums[8], data[128];
+    float ss = 0.f;
+    for (unsigned j = i; j < p.x; j+=256) {
+        float v = p.a[off+j];
+        ss += v*v;
+    }
+    float inv = rsqrtf(block_sum(ss,sums)/p.x+1e-6f);
+    if (i<128) {
+        float v = p.a[off+i] * inv * bf(p.b,i);
+        data[i] = v * sigmoid(p.d[off+i]) * float(reinterpret_cast<const _Float16*>(p.e)[col+i]);
+    }
+    __syncthreads();
+    if (i>=32) return;
+    float a[4];
+    #pragma unroll
+    for (unsigned j=0; j<4; ++j) a[j] = data[i+32*j];
+    hadamard(a);
+    #pragma unroll
+    for (unsigned j=0; j<4; ++j) p.c[off+i+32*j] = a[j]*0.08838834764831844f;
+}
+
 // One wave maintains a column of the recurrent matrix. The first token resets state.
 extern "C" __global__ void delta_update(Step p) {
     unsigned lane = threadIdx.x & 31, row = blockIdx.x*8 + (threadIdx.x >> 5);

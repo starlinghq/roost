@@ -25,3 +25,9 @@ tools/gpu-lease run --device gfx1151 --need-mib 24576 --stream F -- \
 With the v2 draft enabled, greedy decoding verifies up to seven inputs per step. After each draft proposal the worker computes its top-token probability over the configured draft vocabulary. It multiplies the corresponding acceptance estimates from the checkpoint's 50-bin `mtp.spec_cost.cal_g` table. Below 0.75 it stops extending the candidate and verifies the prefix including that proposal. This threshold is a scheduling heuristic. The target still scores the entire vocabulary and supplies every returned ID. Sampled verification keeps its four-row limit. Adapter requests bypass drafting.
 
 Seven rows leave at most six unaccepted inputs in the sixteen-entry convolution ring, preserving all three history positions needed at the next step. The worker reserves seven DeltaNet snapshots per layer with the draft enabled. The hardware `--mtp-check` harness compares forced acceptance lengths against serial distributions and checks adaptive greedy tokens against serial argmax.
+
+## Short DeltaNet windows
+
+The base verifier reads earlier inputs within its window directly from the QKV projection. Only predecessors before the window come from the convolution ring. The seven input positions and three predecessors occupy distinct slots. This permits independent work per row while the decay and beta projections run in other blocks of the same grid.
+
+The recurrent state update still runs in token order. Its output uses the same normalization loop as serial execution before applying the gate and the left scale. The head fits a single H128 rotation. The hardware replay deliberately crosses the ring boundary several times and accepts one, several or all rows.
