@@ -16,6 +16,7 @@
     <Project Path="src/Starlings.Roost.Server/Starlings.Roost.Server.csproj" />
     <Project Path="src/Starlings.Roost.Worker/Starlings.Roost.Worker.csproj" />
     <Project Path="src/Starlings.Roost.Worker.Qwen35/Starlings.Roost.Worker.Qwen35.csproj" />
+    <Project Path="src/Starlings.Roost.Worker.Rocm/Starlings.Roost.Worker.Rocm.csproj" />
     <Project Path="src/Starlings.Roost.Worker.Runtime/Starlings.Roost.Worker.Runtime.csproj" />
   </Folder>
   <Folder Name="/evidence/">

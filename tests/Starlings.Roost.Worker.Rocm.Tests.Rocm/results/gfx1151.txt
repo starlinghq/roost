@@ -1,0 +1,11 @@
+gfx1151 GPU: AMD Radeon 8060S Graphics
+F32 K=37 N=513 rank=3: 4079 output changes across 3 batches
+F32 K=2048 N=4096 rank=8: 32763 output changes across 3 batches
+F32 K=4096 N=2048 rank=16: 16384 output changes across 3 batches
+F16 K=37 N=513 rank=3: 4063 output changes across 3 batches
+F16 K=2048 N=4096 rank=8: 32753 output changes across 3 batches
+F16 K=4096 N=2048 rank=16: 16381 output changes across 3 batches
+BF16 K=37 N=513 rank=3: 3873 output changes across 3 batches
+BF16 K=2048 N=4096 rank=8: 32613 output changes across 3 batches
+BF16 K=4096 N=2048 rank=16: 16354 output changes across 3 batches
+PASS: 300780 projected elements and exact unadapted rows.

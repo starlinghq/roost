@@ -1,0 +1,22 @@
+{
+  "version": 2,
+  "dependencies": {
+    "net10.0": {
+      "starlings.roost.abstractions": {
+        "type": "Project"
+      },
+      "starlings.roost.ops": {
+        "type": "Project",
+        "dependencies": {
+          "Starlings.Roost.Abstractions": "[0.0.0-dev, )"
+        }
+      },
+      "starlings.roost.worker.rocm": {
+        "type": "Project",
+        "dependencies": {
+          "Starlings.Roost.Ops": "[0.0.0-dev, )"
+        }
+      }
+    }
+  }
+}
