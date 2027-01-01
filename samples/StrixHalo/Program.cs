@@ -25,7 +25,7 @@ if (!Qwen4Assets.Matches(tokenizer, Qwen4Assets.TokenizerHash))
     throw new InvalidDataException("Tokenizer digest mismatch.");
 }
 
-int stateFloats = (30 * ((32 * 128 * 128 * (Qwen4Assets.DraftEnabled ? 4 : 1)) + (8 * 8192))) + (24 * 8192) + (10 * 64 * 128);
+int stateFloats = (30 * ((32 * 128 * 128 * (Qwen4Assets.DraftEnabled ? 4 : 1)) + (8 * 8192))) + (24 * 8192) + (10 * Qwen4Assets.IndexRing * 128);
 var profile = new RoostModelProfile
 {
     ModelId = Qwen4Assets.Name,

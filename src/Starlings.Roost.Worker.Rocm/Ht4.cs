@@ -11,6 +11,7 @@ internal sealed unsafe partial class HipSession
     private readonly nint _htIn;
     private readonly nint _htDot;
     private readonly nint _htGrouped;
+    private readonly nint _htWmma;
     private readonly nint _htOut;
     private readonly nint _htDense4;
 
@@ -20,6 +21,7 @@ internal sealed unsafe partial class HipSession
         internal nint Input, Packed, Left, Right, Experts, Rotated, Partial, Output;
         internal int K, N, Splits, GateUp, Count, Active;
         internal nint Groups;
+        internal int Rows;
     }
 
     private DeviceSpan PutBytes(byte[] bytes)
@@ -57,12 +59,12 @@ internal sealed unsafe partial class HipSession
     // One dense vector or one group of active experts. A gate/up stack shares the input vector.
     // Other stacks read one input row per selected expert. Scratch is supplied by the caller.
     internal void Project(in Ht4Matrix matrix, DeviceSpan input, DeviceSpan output, DeviceSpan rotated,
-        DeviceSpan partial, int splits, DeviceSpan selected = default, int active = 1, int rows = 1, DeviceSpan groups = default)
+        DeviceSpan partial, int splits, DeviceSpan selected = default, int active = 1, int rows = 1, DeviceSpan groups = default, bool tiles = false)
     {
         CheckOwner();
         int k = matrix.K, n = matrix.N, count = matrix.Experts;
         if (k <= 0 || k % 128 != 0 || n <= 0 || n % 128 != 0 || active < 1 || active > count
-            || rows is < 1 or > 32 || (long)rows * active > 65535 || splits < 1 || splits > Math.Min(k / 16, 64)
+            || rows < 1 || rows > (tiles ? Strix.Qwen4Assets.TileLimit : Qwen4.Chunk) || (long)rows * active > 65535 || splits < 1 || splits > Math.Min(k / 16, 64)
             || (matrix.GateUp && (k != 2048 || n != 1024)))
         {
             throw new ArgumentException("Unsupported HT4 geometry.");
@@ -93,7 +95,7 @@ internal sealed unsafe partial class HipSession
 
         if (groups.Address != 0)
         {
-            Need(groups, DType.I32, (ulong)(rows * active));
+            Need(groups, DType.I32, (ulong)(tiles ? 1 + (18 * (256 + ((rows * active) / 16))) : rows * active));
             if (count != 256 || active != 8)
             {
                 throw new ArgumentException("Expected Qwen4 top eight routing.");
@@ -104,10 +106,20 @@ internal sealed unsafe partial class HipSession
         {
             Input = input.Address, Packed = matrix.Packed.Address, Left = matrix.Left.Address, Right = matrix.Right.Address,
             Experts = selected.Address, Rotated = rotated.Address, Partial = partial.Address, Output = output.Address,
-            K = k, N = n, Splits = splits, GateUp = matrix.GateUp ? 1 : 0, Count = count, Active = active, Groups = groups.Address,
+            K = k, N = n, Splits = splits, GateUp = matrix.GateUp ? 1 : 0, Count = count, Active = active, Groups = groups.Address, Rows = rows,
         };
         Enqueue(_htIn, (uint)(k + 1023L) / 1024, (uint)(matrix.GateUp ? 1 : active) * (uint)rows, p);
-        if (count == 1 && rows % 4 == 0)
+        if (tiles)
+        {
+            if (count > 1 && groups.Address == 0)
+            {
+                throw new ArgumentException("Expected a route plan for experts.");
+            }
+
+            uint bundles = count > 1 ? 256u + ((uint)(rows * active) / 16) : (uint)(rows + 15) / 16;
+            Enqueue(_htWmma, (uint)n / 128, (uint)splits, p, bundles);
+        }
+        else if (count == 1 && rows % 4 == 0)
         {
             Enqueue(_htDense4, (uint)n / 128, (uint)splits, p, (uint)rows / 4);
         }

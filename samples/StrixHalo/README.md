@@ -21,9 +21,22 @@ curl -fsS http://127.0.0.1:18742/v1/chat/completions -H 'Content-Type: applicati
   -d '{"model":"qwen4-35b-a3b-abliterated","messages":[{"role":"user","content":"What is 23 + 19? Answer with the number only."}],"temperature":0,"max_tokens":128,"chat_template_kwargs":{"enable_thinking":true}}'
 ```
 
-The sample uses Roost's process isolation, C2 transport, host sampler and server. One sequence fits at a time with a 16,384-token total budget. Prompt chunks have at most 32 tokens. Requests must start at position zero and continue with the same handle. Text chat uses off or low reasoning. No vision, tools or prefix reuse. The endpoint has no authentication. Keep it on loopback behind an authenticated gateway. This profile is for testing.
+The sample uses Roost's process isolation, C2 transport, host sampler and server. One sequence fits at a time with a 16,384-token total budget. Prompt chunks have at most 32 tokens by default. Requests must start at position zero and continue with the same handle. Text chat uses off or low reasoning. No vision, tools or prefix reuse. The endpoint has no authentication. Keep it on loopback behind an authenticated gateway. This profile is for testing.
 
 On Radeon 8060S the arithmetic example returned 42 with separate reasoning, and a one-word geography prompt returned Rome. Longer reasoning can exhaust the total budget. Generated answers and timing can change across builds.
+
+## Optional prompt tiles
+
+Set `ROOST_STRIX_WMMA=1` for both host and worker before launch to try wave32 matrix instructions on gfx1151. This increases the prompt chunk limit to 512. Chunks with at least 16 positions use FP16 operands and FP32 accumulation for HT4 and the Q8 channel mixers. The worker groups top-eight routes by expert on the GPU and scatters each result to its original token and selection slot. The injection rows retain full precision. The last tile masks absent rows. Smaller chunks and token generation use the ordinary kernels.
+
+The lower input precision and different summation order can change routing, logits and sampled or greedy output. Compare on your own prompts before using this mode. Omit the variable to use the 32-token reference path. Both modes support the adapter catalog and optional greedy speculation.
+
+After the [hardware setup](../../src/Starlings.Roost.Worker.Rocm/HT4.md), run the tile checks using the same immutable checkpoint. They compare full and partial HT4 tiles with the CPU reference and compare both mixer directions with the ordinary GPU reductions. The mixer test includes a guard row and checks all four injection outputs.
+
+```bash
+tools/gpu-lease run --device gfx1151 --need-mib 4608 --stream F -- \
+  dotnet "$app" --wmma "$MODEL"
+```
 
 ## Resident adapters
 

@@ -98,7 +98,7 @@ internal static class Ht4Tests
         return result;
     }
 
-    internal static void Run(HipSession gpu, string checkpoint)
+    internal static void Run(HipSession gpu, string checkpoint, bool tiles = false)
     {
         using var file = new HgnFile(checkpoint);
         var table = Codebook();
@@ -111,6 +111,17 @@ internal static class Ht4Tests
         })
         {
             var matrix = gpu.LoadHt4(file, name);
+            if (tiles)
+            {
+                if (name != "lm_head")
+                {
+                    RunMatrix(gpu, file, table, name, matrix, 16, true);
+                    RunMatrix(gpu, file, table, name, matrix, 63, true);
+                }
+
+                continue;
+            }
+
             RunMatrix(gpu, file, table, name, matrix, 1);
             if (matrix.Experts > 1 || name == "layers.0.linear_attn.in_proj_qkv")
             {
@@ -122,7 +133,7 @@ internal static class Ht4Tests
         }
     }
 
-    private static void RunMatrix(HipSession gpu, HgnFile file, float[] table, string name, Ht4Matrix matrix, int rows)
+    private static void RunMatrix(HipSession gpu, HgnFile file, float[] table, string name, Ht4Matrix matrix, int rows, bool tiles = false)
     {
         int k = matrix.K, n = matrix.N;
         int active = matrix.Experts == 1 ? 1 : rows == 1 ? 4 : 8;
@@ -136,7 +147,7 @@ internal static class Ht4Tests
             for (int row = 0; row < rows; ++row)
             {
                 // In a four-token bundle, vary the number of matches per expert from 1 to 4.
-                int[] selection = [255, 0, 4 + (row % 4), 32 + row, 80 + (row / 2), 128 + (row / 3), 180 + row, 240];
+                int[] selection = [255, 0, 4 + (row % 4), 32 + row, 80 + (row / 2), 128 + (row / 3), 172 + row, 240];
                 for (int j = 0; j < active; ++j)
                 {
                     experts[(row * active) + j] = selection[(j + row) % active];
@@ -160,8 +171,8 @@ internal static class Ht4Tests
         DeviceSpan groups = default;
         if (active == 8)
         {
-            groups = gpu.Allocate((ulong)experts.Length, DType.I32);
-            gpu.Enqueue(gpu.Lookup("bundle"), 1, 1, new Qwen4.Step { A = ids.Address, B = groups.Address, T = rows });
+            groups = gpu.Allocate(tiles ? 8192UL : (ulong)experts.Length, DType.I32);
+            gpu.Enqueue(gpu.Lookup(tiles ? "wmma_plan" : "bundle"), 1, 1, new Qwen4.Step { A = ids.Address, B = groups.Address, T = rows });
         }
 
         var input = gpu.Allocate((ulong)x.Length, DType.F32);
@@ -186,7 +197,7 @@ internal static class Ht4Tests
         {
             Array.Fill(y, float.NaN);
             gpu.Upload<float>(output, y);
-            gpu.Project(matrix, input, output, rotated, scratch, splits, ids, active, rows, groups);
+            gpu.Project(matrix, input, output, rotated, scratch, splits, ids, active, rows, groups, tiles);
             gpu.Download<float>(output, y);
             if (!Array.TrueForAll(y, float.IsFinite))
             {
@@ -208,7 +219,7 @@ internal static class Ht4Tests
             int count = samples.Count * 128;
             double relative = Math.Sqrt(diff / sum), peak = max / Math.Sqrt(sum / count);
             Console.WriteLine($"{name} rows={rows} splits={splits} compared={count} relativeL2={relative:E4} maxOverRms={peak:E4}");
-            if (!(relative < 3e-6 && peak < 2e-5))
+            if (!(tiles ? relative < 0.001 && peak < 0.006 : relative < 3e-6 && peak < 2e-5))
             {
                 throw new InvalidDataException($"{name} exceeded local HT4 experiment limits");
             }

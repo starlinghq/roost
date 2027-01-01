@@ -45,6 +45,13 @@ internal static class Program
             return;
         }
 
+        if (args is ["--wmma", var matrices])
+        {
+            MixerTests.Run(gpu, matrices);
+            Ht4Tests.Run(gpu, matrices, tiles: true);
+            return;
+        }
+
         if (args is ["--ht4", var checkpoint])
         {
             Ht4Tests.Run(gpu, checkpoint);
