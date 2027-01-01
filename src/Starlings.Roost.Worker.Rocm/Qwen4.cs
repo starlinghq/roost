@@ -281,7 +281,7 @@ internal sealed partial class Qwen4 : IDisposable
                 Weight(p + "A_log", 0, 32);
                 Weight(p + "norm.weight", 0, 128);
                 _history[i] = Alloc(ConvRing * 8192);
-                _state[i] = Alloc(32 * 128 * 128 * (_hasDraft ? VerifyRows : 1));
+                _state[i] = Alloc(Qwen4Assets.DeltaFloats(_hasDraft));
             }
 
             string mlp = layer + "mlp.";
@@ -390,8 +390,12 @@ internal sealed partial class Qwen4 : IDisposable
             Run("delta_prepare", 32, _gate, _a, _b, _weights[p + "dt_bias"], _weights[p + "A_log"]);
         }
 
+        // The high half of Y selects the previous bank by record offset.
+        // Z selects the other bank and stays zero outside verification.
+        int prior = _traceBank * (VerifyRows - 1);
+        int next = (1 - _traceBank) * (VerifyRows - 1);
         Run("delta_update", 512, _gate, _a, _b, _state[i], _values, x: _position,
-            y: _stateSlot, recurrent: true, z: _verifying ? 1 : 0);
+            y: (prior << 16) | _acceptedUpdates, recurrent: true, z: _verifying ? next + 1 : 0);
         if (Join)
         {
             _gpu.DeltaOutput(_matrices[p + "out_proj"], _values, _weights[p + "norm.weight"], _z,
@@ -487,7 +491,7 @@ internal sealed partial class Qwen4 : IDisposable
         }
 
         _speculate = speculate && _hasDraft && slot == -1;
-        _stateSlot = 0;
+        _traceBank = _acceptedUpdates = 0;
         _adapted = slot == -1 ? null : _selections[slot];
         _position = 0;
         _previous = _last = Eos;
@@ -566,7 +570,12 @@ internal sealed partial class Qwen4 : IDisposable
             }
         }
 
-        _stateSlot = 0;
+        _acceptedUpdates = 0;
+        if (_verifying)
+        {
+            _traceBank ^= 1;
+        }
+
         if (_speculate && !_verifying)
         {
             Prime(tokens, _position != 0, _position);

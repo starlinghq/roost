@@ -378,7 +378,26 @@ extern "C" __global__ void delta_update(Step p) {
     float state[4];
     #pragma unroll
     for (unsigned r = 0; r < 4; ++r)
-        state[r] = p.x ? p.d[p.y*524288 + row*128 + lane + r*32] : 0.f;
+        state[r] = p.x ? p.d[row*128 + lane + r*32] : 0.f;
+    // A verified window always commits its first state. Store each remaining
+    // rank-one correction once, then replay only the accepted prefix when
+    // this layer runs again. Alternate banks to avoid read/write races
+    // across blocks sharing a key head. A prefill with no draft never
+    // addresses the banks.
+    // y carries the first record and the accepted count. z is the
+    // one-based first output record, or zero for a serial step.
+    unsigned accepted = p.y & 65535;
+    for (unsigned n = 0; n < accepted; ++n) {
+        const float* entry = p.d + 524288 + ((p.y >> 16) + n)*8192;
+        float delta = entry[row], decay = entry[4096+head];
+        #pragma unroll
+        for (unsigned r=0; r<4; ++r) {
+            unsigned t=lane+32*r;
+            float k = entry[4128+qk+t];
+            // Round the decay first, as in the live update below.
+            state[r] = fmaf(delta, k, state[r]*decay);
+        }
+    }
     for (unsigned n = 0; n < p.t; ++n) {
         const float* qkv = p.a + n*8192;
         float decay = p.b[n*512+head], beta = p.c[n*512+head];
@@ -396,21 +415,30 @@ extern "C" __global__ void delta_update(Step p) {
         #pragma unroll
         for (unsigned r = 0; r < 4; ++r) {
             unsigned t = lane + r*32;
-            state[r] += delta*k[r];
+            state[r] = fmaf(delta, k[r], state[r]);
             dot += state[r]*qkv[qk+t];
         }
         dot = wave_sum(dot);
         if (!lane) p.e[n*4096 + row] = dot;
-        if (p.z) {
+        if (!p.z && n+1 < p.t) continue;
+        if (!p.z || !n) {
             #pragma unroll
             for (unsigned r = 0; r < 4; ++r)
-                p.d[n*524288 + row*128 + lane + r*32] = state[r];
+                p.d[row*128 + lane + r*32] = state[r];
+        } else {
+            // Each row owns its correction. One row per head also
+            // writes the decay and one per pair writes the shared key.
+            float* entry = p.d + 524288 + (p.z-1 + n-1)*8192;
+            if (!lane) {
+                entry[row] = delta;
+                if (row%128==0) entry[4096+head] = decay;
+            }
+            if (row%256==0) {
+                #pragma unroll
+                for (unsigned r=0; r<4; ++r)
+                    entry[4128+qk+lane+32*r] = k[r];
+            }
         }
-    }
-    if (!p.z) {
-        #pragma unroll
-        for (unsigned r = 0; r < 4; ++r)
-            p.d[row*128 + lane + r*32] = state[r];
     }
 }
 

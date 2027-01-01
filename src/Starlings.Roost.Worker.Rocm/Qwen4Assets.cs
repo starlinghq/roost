@@ -17,6 +17,11 @@ internal static class Qwen4Assets
     internal const string TableHash = "d9e6c9e3bd94bdba3be9e8e03bb2f45377a6e31ee74760b0e98b54bcdc2d6fd4";
     internal const string TokenizerHash = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e";
     internal const int VerifyRows = 7;
+
+    // One dense recurrent state, plus two banks of six rank-one updates.
+    internal static int DeltaFloats(bool drafting) =>
+        (32 * 128 * 128) + (drafting ? 2 * (VerifyRows - 1) * 8192 : 0);
+
     internal const int ConvRing = 16;
     internal const int Blocks = 1024;
     internal const int BlockSize = 16;
