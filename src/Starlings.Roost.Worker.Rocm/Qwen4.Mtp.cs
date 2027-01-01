@@ -53,7 +53,7 @@ internal sealed partial class Qwen4
             var bytes = draft.Read(key);
             if (type == 0 && shape is [256, 2048])
             {
-                bytes = HipSession.Interleave(bytes, 256, 64, 64);
+                bytes = PackLinear(bytes, 256);
             }
 
             var device = _gpu.Allocate((ulong)bytes.Length, DType.U8);

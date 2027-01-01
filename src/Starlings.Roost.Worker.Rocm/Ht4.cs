@@ -9,7 +9,7 @@ internal readonly record struct Ht4Matrix(DeviceSpan Packed, DeviceSpan Left, De
 internal sealed unsafe partial class HipSession
 {
     private readonly nint _deltaInputs, _deltaRotate;
-    private readonly nint _htIn, _htScatter;
+    private readonly nint _htIn, _htScatter, _mixRotate;
     private readonly nint[] _htJoint;
     private readonly nint _htDot;
     private readonly nint _htGrouped, _htVerifyGroup;
@@ -56,40 +56,41 @@ internal sealed unsafe partial class HipSession
         }
 
         // Preserve the contiguous vocabulary prefix used for draft shortlists.
-        bool interleave = experts == 1 && !gateUp && name != "lm_head";
+        bool interleave = !gateUp && name != "lm_head";
         byte[] source = file.Read(weight);
-        var packed = interleave ? InterleaveBands(source, n, k) : source;
+        var packed = interleave ? InterleaveBands(source, n, k, experts) : source;
         return new Ht4Matrix(PutBytes(packed), PutBytes(file.Read(left)), PutBytes(file.Read(right)),
             k, n, experts, gateUp, interleave);
     }
 
-    private static byte[] InterleaveBands(byte[] source, int n, int k)
+    private static byte[] InterleaveBands(byte[] source, int n, int k, int experts)
     {
         if (n % 128 != 0 || k % 16 != 0)
         {
             throw new InvalidDataException("Invalid dense HT4 tiling.");
         }
 
-        return Interleave(source, n / 128, k / 16, 128 * 16 / 2);
-    }
-
-    // Copy whole tiles, including all circular trellis boundaries, once
-    // during loading. Only the reordered buffer resides on the device.
-    internal static byte[] Interleave(byte[] source, int bands, int tiles, int bytes)
-    {
-        if (bands <= 0 || tiles <= 0 || bytes <= 0 || checked((long)bands * tiles * bytes) != source.Length)
+        // Preserve the expert stride. Reorder whole tiles inside each
+        // matrix without changing any circular trellis boundaries.
+        const int Bytes = 128 * 16 / 2;
+        int bands = n / 128, tiles = k / 16;
+        if (bands <= 0 || tiles <= 0 || experts <= 0 || checked((long)bands * tiles * Bytes * experts) != source.Length)
         {
             throw new InvalidDataException("Invalid matrix tile geometry.");
         }
 
         byte[] packed = GC.AllocateUninitializedArray<byte>(source.Length);
-        for (int band = 0; band < bands; ++band)
+        int stride = bands * tiles * Bytes;
+        for (int start = 0; start < source.Length; start += stride)
         {
-            for (int t = 0; t < tiles; ++t)
+            for (int band = 0; band < bands; ++band)
             {
-                int src = ((band * tiles) + t) * bytes;
-                int dst = ((t * bands) + band) * bytes;
-                source.AsSpan(src, bytes).CopyTo(packed.AsSpan(dst, bytes));
+                for (int t = 0; t < tiles; ++t)
+                {
+                    int src = start + (((band * tiles) + t) * Bytes);
+                    int dst = start + (((t * bands) + band) * Bytes);
+                    source.AsSpan(src, Bytes).CopyTo(packed.AsSpan(dst, Bytes));
+                }
             }
         }
 
@@ -336,7 +337,8 @@ internal sealed unsafe partial class HipSession
         internal Segment A, B, C, D;
     }
 
-    internal void ProjectTogether(DeviceSpan input, DeviceSpan rotated, DeviceSpan partial, int rows,
+    internal void ProjectTogether(DeviceSpan normalized, DeviceSpan gate, DeviceSpan input, DeviceSpan rotated,
+        DeviceSpan partial, int rows,
         Ht4Matrix a, DeviceSpan outA, Ht4Matrix b, DeviceSpan outB,
         Ht4Matrix c = default, DeviceSpan outC = default, Ht4Matrix d = default, DeviceSpan outD = default)
     {
@@ -376,7 +378,12 @@ internal sealed unsafe partial class HipSession
             Input = input.Address, Left = a.Left.Address, Rotated = rotated.Address, Partial = partial.Address,
             K = 2048, N = n, Splits = 8, Count = 1, Active = 1, Rows = rows,
         };
-        Enqueue(_htIn, 2, (uint)rows, packet.P);
+        Need(normalized, DType.F32, (ulong)rows * 8192);
+        Need(gate, DType.F32, (ulong)rows * 8192);
+        Enqueue(_mixRotate, 2, (uint)rows, new Qwen4.Step
+        {
+            A = normalized.Address, B = gate.Address, C = input.Address, D = a.Left.Address, E = rotated.Address,
+        });
         Enqueue(_htJoint[rows - 2], (uint)n / 128, 8, packet);
         Enqueue(_htScatter, (uint)(n + 1023L) / 1024, (uint)rows, packet);
     }

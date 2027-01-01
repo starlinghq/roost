@@ -311,6 +311,14 @@ __device__ inline void ht4_group(Ht4Params p, unsigned mask) {
     unsigned within = wave + (Gate && band >= 4 ? 8 : 0);
     const unsigned* w = p.packed + Index(expert)*p.n*(p.k / 8)
         + Index(Gate ? band%4 : band)*pitch*tiles*32 + within*32 + lane;
+    // The down matrix is interleaved within each expert. The paired
+    // gate/up projection still uses two halves of the original tile.
+    if constexpr (!Gate) {
+        if (p.bands) {
+            w = p.packed + Index(expert)*p.n*(p.k / 8) + band*256 + threadIdx.x;
+            pitch = p.n / 16;
+        }
+    }
     unsigned ids[Rows], input[Rows];
     #pragma unroll
     for (unsigned r=0; r<Rows; ++r) {
