@@ -79,6 +79,64 @@ public sealed class SamplingTests
     }
 
     [Fact]
+    public void BoundedDrawMatchesFullMassWithTiesTailsAndNonfiniteValues()
+    {
+        const int Vocab = 16416;
+        var random = new Random(531);
+        uint[] allowAll = [.. Enumerable.Repeat(uint.MaxValue, Vocab / 32)];
+        float[] row = new float[Vocab];
+        for (int trial = 0; trial < 96; ++trial)
+        {
+            float temp = new[] { 0.1f, 0.6f, 1f, 2f }[trial % 4];
+            for (int i = 0; i < row.Length; ++i)
+            {
+                row[i] = -temp * (20.01f + (4 * random.NextSingle()));
+            }
+
+            int count = new[] { 1, 2, 64, 65, 66, 511, 8192, 8193 }[(trial / 4) % 8];
+            for (int i = 0; i < count; ++i)
+            {
+                row[(i * 17) % Vocab] = trial < 32 ? 0f : -random.NextSingle() * 6 * temp;
+            }
+
+            row[0] = 0f;
+            row[7] = float.NaN;
+            row[8] = float.NegativeInfinity;
+            row[9] = -20f * temp;
+            row[10] = MathF.BitDecrement(row[9]);
+            row[11] = MathF.BitIncrement(row[9]);
+            for (ulong offset = 0; offset < 4; ++offset)
+            {
+                // A full mask forces the ordinary sampler over exactly the same set.
+                ulong seed = 12041UL + (uint)trial;
+                int[] expected = Run(row, Vocab, temp, 0, 1, 0, seed, offset, mask: allowAll);
+                Assert.Equal(expected, Run(row, Vocab, temp, 0, 1, 0, seed, offset));
+            }
+        }
+    }
+
+    [Fact]
+    public void SkippedTailCanChangeTheWinner()
+    {
+        const int Vocab = 16384;
+        float[] row = [.. Enumerable.Repeat(-20.001f, Vocab)];
+        uint[] mask = [.. Enumerable.Repeat(uint.MaxValue, Vocab / 32)];
+        // Pick a second weight so that the uniform falls just inside token
+        // zero with two tokens but crosses into token one with the full tail.
+        ulong offset = 0;
+        while (CpuPhilox.Uniform(73, offset) is < 0.6 or > 0.9)
+        {
+            ++offset;
+        }
+
+        double u = CpuPhilox.Uniform(73, offset);
+        row[0] = 0f;
+        row[1] = (float)Math.Log((1 / u) - 1 - 1e-5);
+        Assert.Equal([1], Run(row, Vocab, 1, 0, 1, 0, 73, offset, mask: mask));
+        Assert.Equal([1], Run(row, Vocab, 1, 0, 1, 0, 73, offset));
+    }
+
+    [Fact]
     public void ConcentratedUntruncatedDrawsMatchSortedMassIncludingATie()
     {
         const int Vocab = 8192;
