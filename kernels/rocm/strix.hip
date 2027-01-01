@@ -111,7 +111,7 @@ struct Ht4Params {
     float* output;
     unsigned k, n, splits, gate_up, count, active;
     const unsigned* groups;
-    unsigned rows;
+    unsigned rows, bands;
 };
 static_assert(sizeof(Ht4Params) == 104);
 
@@ -189,11 +189,11 @@ __device__ inline void ht4_part(Ht4Params p) {
     const unsigned pitch = Gate ? 16 : 8;
     const unsigned within = wave + (Gate && band >= 4 ? 8 : 0);
     const unsigned* weights = p.packed + Index(expert)*p.n*(p.k / 8)
-                            + Index(row)*pitch*tiles*32 + within*32 + lane;
+                            + Index(row)*pitch*(p.bands ? 1 : tiles)*32 + within*32 + lane;
     const float* input = p.rotated + (Gate ? Index(blockIdx.z/p.active)*p.k : Index(blockIdx.z)*p.k) + (lane >= 16 ? 8 : 0);
     float acc0 = 0, acc1 = 0;
     for (unsigned t = blockIdx.y; t < tiles; t += p.splits) {
-        unsigned word = weights[Index(t)*pitch*32];
+        unsigned word = weights[Index(t)*(p.bands ? p.bands*8 : pitch)*32];
         unsigned previous = __shfl(word, (lane + 31) & 31, 32);
         Index stream = (Index(previous) << 32) | word;
         #pragma unroll
@@ -227,11 +227,11 @@ template<unsigned Rows>
 __device__ inline void dense_window(Ht4Params p, unsigned first = 0) {
     unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     unsigned tiles = p.k / 16, row = blockIdx.z * Rows;
-    const unsigned* band = p.packed + Index(blockIdx.x-first)*tiles*256 + wave*32 + lane;
+    const unsigned* band = p.packed + Index(blockIdx.x-first)*(p.bands ? 1 : tiles)*256 + wave*32 + lane;
     const float* input = p.rotated + Index(row)*p.k + (lane >= 16 ? 8 : 0);
     float lo[Rows] = {}, hi[Rows] = {};
     for (unsigned t = blockIdx.y; t < tiles; t += p.splits) {
-        unsigned word = band[t*256];
+        unsigned word = band[t*(p.bands ? p.bands : 1)*256];
         unsigned previous = __shfl(word, (lane + 31) & 31, 32);
         Index stream = (Index(previous) << 32) | word;
         #pragma unroll
@@ -403,6 +403,7 @@ template<unsigned Rows>
 __device__ inline void ht4_join(Joint j) {
     Segment s = segment(j, blockIdx.x * 128);
     j.p.packed = s.packed;
+    j.p.bands = s.n/128;
     j.p.k = 2048;
     j.p.splits = 8;
     dense_window<Rows>(j.p, s.first/128);

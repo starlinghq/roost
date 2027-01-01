@@ -30,3 +30,9 @@ When four neighboring positions select the same expert, the worker can decode a 
 For two to six verifier rows, projections with the same input and identical left scale vectors can reuse one rotation. The model loader compares the scales for each group. Any difference disables grouping. The eligible groups are the DeltaNet input and gate, the attention query/key/value and index projections, and the shared expert gate and up projections. Each output uses its own right scales. Groups occupy disjoint 128-column bands of the same eight-way reduction scratch. The serial, adapter and draft paths keep individual projection calls.
 
 The hardware HT4 suite checks router tie order and normalized weights. The verification replay also compares complete distributions from the grouped path against separate serial projections after partial and full window acceptance.
+
+## Device layout for dense matrices
+
+After checking each tensor the loader reorders intact 1,024-byte blocks of 128 outputs by 16 inputs. It changes the outer indices from [output band, input tile] to [input tile, output band]. Neighboring verification workgroups can then read consecutive blocks. Only one copy of each tensor stays on the GPU. The scalar, windowed, grouped dense and prompt WMMA paths agree on this order. Expert matrices and the vocabulary head keep the file layout so that a draft shortlist remains a contiguous prefix.
+
+The hardware harness reads the reordered buffers back and compares every block of each tested dense matrix with its original bytes. The independent serial reference continues to read the unmodified checkpoint.
