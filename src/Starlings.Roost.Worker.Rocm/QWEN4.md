@@ -6,7 +6,9 @@ The context limit is **16,384 tokens including generation**. Each attention laye
 
 The hardware harness accepts `--index` in place of `--generate` and its arguments. It compares 55 device selections with a CPU sort for 513 to 4,096 candidates, including constant and tied scores. Run this under the same lease. This only tests the selection stage.
 
-The hardware harness also accepts `--gqa`. It compares the single-head and paired-head attention kernels element for element, including the transition to sparse selection, partial groups and long histories. Prompt batches of 16 or more positions reuse each key and value load across two heads. Smaller batches use a single head per workgroup. Both kernels retain the per-head reduction order.
+The hardware harness also accepts `--gqa`. It compares single-head, paired-head and split attention element for element, including the transition to sparse selection, partial groups and long histories. Prompt batches of 16 or more positions reuse each key and value load across two heads. Smaller batches use a single head per workgroup. Both kernels retain the per-head reduction order.
+
+For one to seven rows with at least 128 total positions, a separate grid computes the causal dot products. Each wave shares a key between two heads. A second grid reads the scores from projection scratch, preserving the original softmax reduction and value accumulation order. The scratch stride covers 512 groups of four keys plus up to three tail keys.
 
 ## Repeat the smoke test
 

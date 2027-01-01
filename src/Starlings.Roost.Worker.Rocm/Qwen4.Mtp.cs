@@ -128,11 +128,13 @@ internal sealed partial class Qwen4
 
     private void TopOne(Span<int> result, int vocabulary = Vocab, bool confidence = false)
     {
-        Run("top_one", 256, _logits, default, _best, _ids, x: vocabulary);
-        Run("top_one", 1, _best, _ids, default, _winner, x: 256);
+        // Draft scoring has one row. Use the second row of peak scratch
+        // to carry the 256 local softmax sums into the winner reduction.
+        var mass = confidence ? _best : default;
+        Run("top_one", 256, _logits, default, _best, _ids, mass, x: vocabulary);
+        Run("top_one", 1, _best, _ids, default, _winner, mass, x: 256);
         if (confidence)
         {
-            Run("draft_confidence", 1, _logits, _winner, x: vocabulary);
             Span<int> packed = stackalloc int[2];
             _gpu.Download<int>(_winner, packed);
             result[0] = packed[0];
@@ -167,13 +169,17 @@ internal sealed partial class Qwen4
 
     private int Draft(ReadOnlySpan<int> tokens, bool shifted, int position, bool score, bool confidence = false)
     {
-        Span<float> ids = stackalloc float[tokens.Length];
-        for (int i = 0; i < ids.Length; ++i)
+        if (tokens.Length > 1)
         {
-            ids[i] = tokens[i];
+            Span<float> ids = stackalloc float[tokens.Length];
+            for (int i = 0; i < ids.Length; ++i)
+            {
+                ids[i] = tokens[i];
+            }
+
+            _gpu.Upload<float>(_tokens, ids);
         }
 
-        _gpu.Upload<float>(_tokens, ids);
         int targetPosition = _position, targetRows = _rows;
         _position = position;
         _rows = tokens.Length;
@@ -183,11 +189,10 @@ internal sealed partial class Qwen4
         {
             Run("mtp_shift", 32, _draftResidual, _carry, _qkv, x: shifted ? 1 : 0);
             Run("grouped_norm", 1, _qkv, _weights["mtp.pre_fc_norm_hidden.weight"], _normalized, x: 8192);
-            Run("mtp_embed", 8, _weights["embed_tokens.weight"], _gate, _tokens);
+            Run("mtp_embed", 8, _weights["embed_tokens.weight"], _gate, _tokens, x: tokens[0]);
             Run("grouped_norm", 1, _gate, _weights["mtp.pre_fc_norm_embedding.weight"], _mixed, x: 2048);
-            Run("mtp_fc", 1280, _normalized, _weights["mtp.fc_hidden.weight"], _mixed,
-                _weights["mtp.fc_embedding.weight"], _residual, _result);
-            Run("mtp_add", 32, _residual, _result);
+            Run("mtp_fc", 256, _normalized, _weights["mtp.fc_hidden.weight"], _mixed,
+                _weights["mtp.fc_embedding.weight"], _residual);
             Mix(DraftLayer + "attn_hyper_connection.");
             Attention(DraftLayer + "self_attn.", 40, cacheOnly: !score);
             if (!score)

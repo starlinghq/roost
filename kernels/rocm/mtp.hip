@@ -2,7 +2,7 @@
 // behind the embedding, retaining the last accepted residual between chunks.
 extern "C" __global__ void mtp_embed(Step p) {
     unsigned i = ix(), row = blockIdx.y;
-    p.b[row*2048 + i] = q4c(p.a, unsigned(p.c[row])*2048 + i, 248320*2048);
+    p.b[row*2048 + i] = q4c(p.a, (p.t == 1 ? p.x : unsigned(p.c[row]))*2048 + i, 248320*2048);
 }
 
 extern "C" __global__ void mtp_shift(Step p) {
@@ -15,23 +15,31 @@ extern "C" __global__ void mtp_carry(Step p) {
     p.b[i] = p.a[p.x*8192+i];
 }
 
-// Project the normalized embedding once per position and normalized trunk
-// hidden separately for each of the four streams.
+// A wave owns one channel in all four streams. Reuse the two decoded
+// hidden weights across streams and broadcast the embedding in registers.
 extern "C" __global__ void mtp_fc(Step p) {
-    unsigned j = ix()/32, channel = j%2048;
-    unsigned row = blockIdx.y;
-    float value = j < 8192
-        ? affine<2048>(p.a + row*8192 + (j/2048)*2048, p.b, channel)
-        : affine<2048>(p.c + row*2048, p.d, channel);
-    if (!(threadIdx.x & 31)) {
-        if (j < 8192) p.e[row*8192+j] = value;
-        else p.f[row*2048+channel] = value;
+    unsigned lane = threadIdx.x & 31, channel = ix()/32, row = blockIdx.y;
+    const unsigned char* w = reinterpret_cast<const unsigned char*>(p.b) + channel*2176;
+    const _Float16* dm = reinterpret_cast<const _Float16*>(w + 2048);
+    float sum[4] = {};
+    #pragma unroll 4
+    for (unsigned start = 0; start < 2048; start += 64) {
+        unsigned j = start + 2*lane;
+        float m = dm[start/32 + 1], d = dm[start/32];
+        float a = fmaf(float(w[j]), d, m), b = fmaf(float(w[j+1]), d, m);
+        #pragma unroll
+        for (unsigned t=0; t<4; ++t) {
+            unsigned off = (row*4+t)*2048 + j;
+            sum[t] = fmaf(p.a[off], a, sum[t]);
+            sum[t] = fmaf(p.a[off+1], b, sum[t]);
+        }
     }
-}
-
-extern "C" __global__ void mtp_add(Step p) {
-    unsigned i = ix(), row = blockIdx.y;
-    p.a[row*8192+i] += p.b[row*2048 + i%2048];
+    float embedding = affine<2048>(p.c + row*2048, p.d, channel);
+    #pragma unroll
+    for (unsigned t=0; t<4; ++t) {
+        float value = wave_sum(sum[t]) + embedding;
+        if (!lane) p.e[(row*4+t)*2048+channel] = value;
+    }
 }
 
 extern "C" __global__ void mtp_linear(Step p) {
@@ -101,20 +109,23 @@ extern "C" __global__ void top_one(Step p) {
             reinterpret_cast<int*>(p.d)[out] = id;
         }
     }
-}
 
-// Confidence is a scheduling hint only. The target still verifies every ID.
-extern "C" __global__ void draft_confidence(Step p) {
-    unsigned i = threadIdx.x;
-    __shared__ float sums[8];
-    unsigned best = reinterpret_cast<const unsigned*>(p.b)[0];
-    if (best >= p.x) {
-        if (!i) p.b[1] = 0.f;
-        return;
+    // One partial normalizer per workgroup, rescaled to the global maximum
+    // in the second pass. Only the draft scheduling hint uses these sums.
+    if (p.e) {
+        __shared__ float mass_sums[8];
+        __shared__ float peak;
+        if (!threadIdx.x) peak = best;
+        __syncthreads();
+        float mass = 0.f;
+        for (unsigned j = ix(); j < p.x; j += gridDim.x*256) {
+            float term = __expf(p.a[j] - peak);
+            mass += p.b ? term*p.e[256+j] : term;
+        }
+        mass = block_sum(mass, mass_sums);
+        if (!threadIdx.x) {
+            if (p.b) p.d[1] = 1.f/mass;
+            else p.e[256+blockIdx.x] = __builtin_isfinite(peak) ? mass : 0.f;
+        }
     }
-    float maximum = p.a[best];
-    float mass = 0.f;
-    for (unsigned j=i; j<p.x; j+=256) mass += __expf(p.a[j]-maximum);
-    mass = block_sum(mass, sums);
-    if (!i) p.b[1] = 1.f/mass;
 }

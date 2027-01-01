@@ -452,7 +452,18 @@ internal sealed partial class Qwen4 : IDisposable
             Run("index_select", 1, _scores, _chosen, x: _position);
         }
 
-        Run(_rows >= 16 ? "attention2" : "attention", _rows >= 16 ? 8 : 16, _qkv, _history[i], _state[i], _values, _chosen, x: _position);
+        // Reuse projection scratch until o_proj. Each of 16 heads needs
+        // at most 2,051 keys rounded up to 2,080 floats per row.
+        if (_rows <= VerifyRows && _position + _rows >= 128)
+        {
+            int keys = Math.Min(2051, _position + _rows);
+            Run("attention_dots", 8 * ((keys + 7) / 8), _qkv, _history[i], _state[i], _values, _chosen, _partial, x: _position);
+            Run("attention_values", 16, _qkv, _history[i], _state[i], _values, _chosen, _partial, x: _position);
+        }
+        else
+        {
+            Run(_rows >= 16 ? "attention2" : "attention", _rows >= 16 ? 8 : 16, _qkv, _history[i], _state[i], _values, _chosen, x: _position);
+        }
         Project(p + "o_proj", _values, _result);
     }
 

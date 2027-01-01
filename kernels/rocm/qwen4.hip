@@ -640,9 +640,39 @@ __device__ inline unsigned source_token(Step p, unsigned pos) {
     return p.e ? unsigned(reinterpret_cast<const int*>(p.e)[pos/4])*4 + (pos&3) : pos;
 }
 
+// Distribute the causal dot products across position tiles for small
+// decode batches. Each wave shares a key across two heads.
+extern "C" __global__ void attention_dots(Step p) {
+    unsigned end = p.x + blockIdx.y;
+    if (end >= 2051) {
+        p.e += blockIdx.y * 513;
+        end = 2047 + ((end + 1) & 3);
+    } else {
+        p.e = nullptr;
+    }
+    unsigned h = (blockIdx.x % 8)*2;
+    unsigned pos = (blockIdx.x/8)*8 + threadIdx.x/32, lane = threadIdx.x & 31;
+    if (pos > end) return;
+    unsigned slot = source_token(p,pos)*512 + (h/8)*256;
+    const float* q = p.a + blockIdx.y*8192 + h*512;
+    float sum = 0.f, other = 0.f;
+    #pragma unroll
+    for (unsigned i = lane; i < 256; i += 32) {
+        float key = p.b[slot+i];
+        sum += q[i]*key;
+        other += q[512+i]*key;
+    }
+    sum = wave_sum(sum);
+    other = wave_sum(other);
+    if (!lane) {
+        p.f[(blockIdx.y*16+h)*2080+pos] = sum * 0.0625f;
+        p.f[(blockIdx.y*16+h+1)*2080+pos] = other * 0.0625f;
+    }
+}
+
 // Share a key and value load across consecutive queries in a KV group.
 // Keep per-head dot products and the token order of the scalar reference.
-template<unsigned H>
+template<unsigned H, bool Separate = false>
 __device__ inline void grouped_attention(Step p) {
     unsigned end = p.x + blockIdx.y;
     if (end >= 2051) {
@@ -657,19 +687,24 @@ __device__ inline void grouped_attention(Step p) {
     float* dest = p.d + blockIdx.y*4096 + first*256;
     __shared__ float scores[H][2051], sums[8];
     float den[H], result[H] = {};
-    for (unsigned pos = col/32; pos <= end; pos += 8) {
-        float dots[H] = {};
-        unsigned slot = source_token(p,pos)*512 + base;
-        #pragma unroll
-        for (unsigned i = lane; i < 256; i += 32) {
-            float key = p.b[slot+i];
+    if constexpr (Separate) {
+        for (unsigned pos = col; pos <= end; pos += 256)
+            scores[0][pos] = p.f[(blockIdx.y*16+first)*2080+pos];
+    } else {
+        for (unsigned pos = col/32; pos <= end; pos += 8) {
+            float dots[H] = {};
+            unsigned slot = source_token(p,pos)*512 + base;
             #pragma unroll
-            for (unsigned h=0; h<H; ++h) dots[h] += q[512*h+i]*key;
-        }
-        #pragma unroll
-        for (unsigned h=0; h<H; ++h) {
-            float dot = wave_sum(dots[h]);
-            if (!lane) scores[h][pos] = dot * 0.0625f;
+            for (unsigned i = lane; i < 256; i += 32) {
+                float key = p.b[slot+i];
+                #pragma unroll
+                for (unsigned h=0; h<H; ++h) dots[h] += q[512*h+i]*key;
+            }
+            #pragma unroll
+            for (unsigned h=0; h<H; ++h) {
+                float dot = wave_sum(dots[h]);
+                if (!lane) scores[h][pos] = dot * 0.0625f;
+            }
         }
     }
     __syncthreads();
@@ -701,17 +736,18 @@ __device__ inline void grouped_attention(Step p) {
         // Fetch a full strip before the dependent accumulation chain.
         // Each indexed group is four consecutive tokens. Keep the final
         // partial strip on the scalar path to respect the causal boundary.
-        for (; pos+15 <= end; pos+=16) {
-            float values[16];
+        constexpr unsigned Strip = Separate ? 32 : 16;
+        for (; pos+Strip-1 <= end; pos+=Strip) {
+            float values[Strip];
             #pragma unroll
-            for (unsigned j = 0; j < 16; j += 4) {
+            for (unsigned j = 0; j < Strip; j += 4) {
                 unsigned start = source_token(p,pos+j)*512 + base + col;
                 #pragma unroll
                 for (unsigned r = 0; r < 4; ++r)
                     values[j+r] = p.c[start+r*512];
             }
             #pragma unroll
-            for (unsigned j = 0; j < 16; ++j)
+            for (unsigned j = 0; j < Strip; ++j)
                 result[0] += scores[0][pos+j]*values[j];
         }
     }
@@ -725,6 +761,7 @@ __device__ inline void grouped_attention(Step p) {
     for (unsigned h=0; h<H; ++h)
         dest[256*h+col] = result[h]/den[h]*sigmoid(q[h*512+256+col]);
 }
+extern "C" __global__ void attention_values(Step p) { grouped_attention<1,true>(p); }
 extern "C" __global__ void attention2(Step p) { grouped_attention<2>(p); }
 extern "C" __global__ void attention(Step p) { grouped_attention<1>(p); }
 
