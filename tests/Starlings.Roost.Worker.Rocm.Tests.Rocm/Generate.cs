@@ -75,9 +75,9 @@ internal static class Generate
                     while (!stop && output.Count < limit)
                     {
                         int n = Math.Min(width, limit - output.Count);
-                        int count = model.GreedyStep(output[^1], verified.AsSpan(0, n));
+                        int count = model.GreedyStep(output[^1], verified.AsSpan(0, n), out int drafted);
                         steps++;
-                        proposed += n - 1;
+                        proposed += drafted;
                         for (int i = 0; i < count; ++i)
                         {
                             output.Add(verified[i]);

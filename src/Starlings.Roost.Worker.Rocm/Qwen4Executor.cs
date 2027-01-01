@@ -18,6 +18,7 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
     private Qwen4? _model;
     private ulong _handle;
     private int _slot = -1;
+    private const int SampleRows = 4;
     private readonly int[] _verified = new int[Qwen4.VerifyRows];
     private int _next, _count;
     private int _expected = -1;
@@ -122,7 +123,7 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
 
                 if (pending == 0)
                 {
-                    int width = Math.Min(Qwen4.VerifyRows, Qwen4.Capacity - model.Position);
+                    int width = Math.Min(_sampleWindow ? SampleRows : Qwen4.VerifyRows, Qwen4.Capacity - model.Position);
                     if (sequence.MaxNewTokensLeft > 0)
                     {
                         width = (int)Math.Min((uint)width, sequence.MaxNewTokensLeft);
@@ -131,13 +132,13 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
                     if (_sampleWindow)
                     {
                         _count = width;
-                        _windowLogits ??= new float[Qwen4.VerifyRows * Qwen4.Vocab];
+                        _windowLogits ??= new float[SampleRows * Qwen4.Vocab];
                         _previous = model.ProposeSampled(_expected, _verified.AsSpan(0, width),
                             _windowLogits.AsSpan(0, width * Qwen4.Vocab));
                     }
                     else
                     {
-                        _count = model.GreedyStep(_expected, _verified.AsSpan(0, width));
+                        _count = model.GreedyStep(_expected, _verified.AsSpan(0, width), out _);
                     }
 
                     _next = 0;

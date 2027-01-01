@@ -102,3 +102,19 @@ extern "C" __global__ void top_one(Step p) {
         }
     }
 }
+
+// Confidence is a scheduling hint only. The target still verifies every ID.
+extern "C" __global__ void draft_confidence(Step p) {
+    unsigned i = threadIdx.x;
+    __shared__ float sums[8];
+    unsigned best = reinterpret_cast<const unsigned*>(p.b)[0];
+    if (best >= p.x) {
+        if (!i) p.b[1] = 0.f;
+        return;
+    }
+    float maximum = p.a[best];
+    float mass = 0.f;
+    for (unsigned j=i; j<p.x; j+=256) mass += __expf(p.a[j]-maximum);
+    mass = block_sum(mass, sums);
+    if (!i) p.b[1] = 1.f/mass;
+}

@@ -15,7 +15,7 @@ internal static class VerificationTests
         model.Reset(speculate: true);
         model.Forward(prompt, single);
         int first = 760;
-        foreach (var (width, take) in new[] { (4, 1), (4, 3), (4, 2), (4, 4), (3, 2), (2, 1), (1, 1), (4, 4) })
+        foreach (var (width, take) in new[] { (4, 1), (4, 3), (4, 2), (4, 4), (3, 2), (2, 1), (1, 1), (4, 4), (6, 1), (6, 6), (5, 3), (6, 5), (2, 2) })
         {
             var window = inputs.AsSpan(0, width);
             int previous = model.ProposeSampled(first, window, scores.AsSpan(0, width * Qwen4.Vocab));
@@ -40,5 +40,37 @@ internal static class VerificationTests
         }
 
         Console.WriteLine($"PASS: {replay.Count} verified distributions match serial replay.");
+
+        model.Reset(speculate: true);
+        model.Forward(prompt, single);
+        first = 760;
+        var generated = new List<int>();
+        for (int step = 0; step < 8; ++step)
+        {
+            int accepted = model.GreedyStep(first, inputs, out int proposed);
+            if (proposed is < 1 or >= Qwen4.VerifyRows || accepted < 1 || accepted > proposed + 1)
+            {
+                throw new InvalidDataException("Invalid proposal or acceptance count.");
+            }
+
+            generated.AddRange(inputs.AsSpan(0, accepted));
+            first = generated[^1];
+        }
+
+        model.Reset();
+        model.Forward(prompt, single);
+        first = 760;
+        foreach (int token in generated)
+        {
+            model.Forward(first, single);
+            if (token != Array.IndexOf(single, single.Max()))
+            {
+                throw new InvalidDataException($"Adaptive verification mismatch at position {model.Position - 1}.");
+            }
+
+            first = token;
+        }
+
+        Console.WriteLine($"PASS: {generated.Count} adaptive tokens match serial greedy decoding.");
     }
 }

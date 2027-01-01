@@ -11,6 +11,7 @@ internal sealed partial class Qwen4 : IDisposable
     internal static readonly int Chunk = Qwen4Assets.TokensPerStep;
     private int _rows = 1;
     private bool _tiledPrompt;
+    private bool Window => _verifying && _rows is >= 2 and <= VerifyRows;
     private bool UseTiles => _tiledPrompt && _rows >= 16;
     internal const int Vocab = 248320;
     internal const int Capacity = Qwen4Assets.Blocks * Qwen4Assets.BlockSize;
@@ -321,16 +322,17 @@ internal sealed partial class Qwen4 : IDisposable
         Run("grouped_norm", 4, _residual, _weights[p + "hc_norm.weight"], _normalized, x: 2048);
         Run(UseTiles ? "wmma_down" : "mix_down", UseTiles ? (inject ? 3 : 2) : (inject ? 33 : 32), _normalized, _weights[p + "input_mix_weight_down.weight"], _low,
             inject ? _weights[p + "block_inject_weight.weight"] : default, _inject);
-        Run(_rows == 4 ? "mix_up4" : UseTiles ? "wmma_up" : "mix_up", UseTiles ? 64 : 1024,
-            _low, _weights[p + "input_mix_weight_up.weight"], _gate, recurrent: _rows == 4);
+        bool window = _rows == 4 || Window;
+        Run(window ? "mix_window_up" : UseTiles ? "wmma_up" : "mix_up", UseTiles ? 64 : 1024,
+            _low, _weights[p + "input_mix_weight_up.weight"], _gate, recurrent: window);
         Run("mix_streams", 8, _normalized, _gate, _mixed);
     }
 
     private void Ple()
     {
         const string P = "layers.1.ple.";
-        Run("linear", 1024, _tableRow, _weights[P + "key_proj.weight"], _qkv, y: 8192);
-        Run("linear", 256, _tableRow, _weights[P + "value_proj.weight"], _result, y: 2048);
+        Run(Window ? "linear_windowed" : "linear", 1024, _tableRow, _weights[P + "key_proj.weight"], _qkv, y: 8192, recurrent: Window);
+        Run(Window ? "linear_windowed" : "linear", 256, _tableRow, _weights[P + "value_proj.weight"], _result, y: 2048, recurrent: Window);
         Run("grouped_norm", 4, _qkv, _weights[P + "norm_key.weight"], _normalized, x: 2048);
         Run("grouped_norm", 4, _residual, _weights[P + "norm_query.weight"], _gate, x: 2048);
         Run("ple_gate", 4, _normalized, _gate, _result, _qkv);
@@ -384,7 +386,7 @@ internal sealed partial class Qwen4 : IDisposable
 
     private void FeedForward(string p)
     {
-        Run("linear", 32, _mixed, _weights[p + "gate.weight"], _expertGates, y: 256);
+        Run(Window ? "linear_windowed" : "linear", 32, _mixed, _weights[p + "gate.weight"], _expertGates, y: 256, recurrent: Window);
         Run("route", 1, _expertGates, _expertIds, _expertWeights);
         if (!_drafting && _rows > 1)
         {

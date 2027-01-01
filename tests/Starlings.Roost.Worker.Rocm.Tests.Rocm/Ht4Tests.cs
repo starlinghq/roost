@@ -134,7 +134,7 @@ internal static class Ht4Tests
             RunMatrix(gpu, file, table, name, matrix, 1);
             if (matrix.Experts > 1 || name == "layers.0.linear_attn.in_proj_qkv")
             {
-                foreach (int rows in new[] { 4, 7, 28 })
+                foreach (int rows in new[] { 2, 3, 4, 5, 6, 7, 28 })
                 {
                     RunMatrix(gpu, file, table, name, matrix, rows);
                 }

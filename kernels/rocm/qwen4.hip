@@ -74,29 +74,38 @@ extern "C" __global__ void mix_down(Step p) {
     }
 }
 
-// Apply the same four groups of 64 Q8 weights to four verifier rows.
+// Apply the same four groups of 64 Q8 weights to the verifier rows.
 // Each row keeps the scalar kernel's column and wave reduction order.
-extern "C" __global__ void mix_up4(Step p) {
+template<unsigned Rows>
+__device__ inline void mix_window(Step p) {
     const unsigned row = ix() >> 5, lane = threadIdx.x & 31;
     const unsigned char* w = reinterpret_cast<const unsigned char*>(p.b) + row*272;
     const _Float16* dm = reinterpret_cast<const _Float16*>(w + 256);
-    float sum[4] = {};
+    float sum[Rows] = {};
     #pragma unroll
     for (unsigned start = 0; start < 256; start += 64) {
         unsigned j = start + 2*lane;
         float m = dm[start/32 + 1], d = dm[start/32];
         float a = fmaf(float(w[j]), d, m), b = fmaf(float(w[j+1]), d, m);
         #pragma unroll
-        for (unsigned t = 0; t < 4; ++t) {
+        for (unsigned t = 0; t < Rows; ++t) {
             sum[t] = fmaf(p.a[t*256 + j], a, sum[t]);
             sum[t] = fmaf(p.a[t*256 + j+1], b, sum[t]);
         }
     }
     #pragma unroll
-    for (unsigned t = 0; t < 4; ++t) {
+    for (unsigned t = 0; t < Rows; ++t) {
         float v = wave_sum(sum[t]);
         if (lane == 0) p.c[t*8192 + row] = v;
     }
+}
+
+extern "C" __global__ void mix_window_up(Step p) {
+    if (p.t == 2) mix_window<2>(p);
+    else if (p.t == 3) mix_window<3>(p);
+    else if (p.t == 4) mix_window<4>(p);
+    else if (p.t == 5) mix_window<5>(p);
+    else if (p.t == 6) mix_window<6>(p);
 }
 
 extern "C" __global__ void mix_up(Step p) {
@@ -105,6 +114,32 @@ extern "C" __global__ void mix_up(Step p) {
     unsigned row = ix() >> 5;
     float sum = affine<256>(p.a, p.b, row);
     if (!(threadIdx.x & 31)) p.c[row] = sum;
+}
+
+template<unsigned Rows>
+__device__ inline void linear_window(Step p) {
+    unsigned row = ix() >> 5, lane = threadIdx.x & 31;
+    if (row >= p.y) return;
+    float sum[Rows] = {};
+    #pragma unroll 4
+    for (unsigned j = lane; j < 2048; j += 32) {
+        float w = bf(p.b, row*2048 + j);
+        #pragma unroll
+        for (unsigned r=0; r<Rows; ++r) sum[r] = fmaf(p.a[j+r*2048], w, sum[r]);
+    }
+    #pragma unroll
+    for (unsigned r=0; r<Rows; ++r) {
+        float v = wave_sum(sum[r]);
+        if (!lane) p.c[row + r*p.y] = v;
+    }
+}
+
+extern "C" __global__ void linear_windowed(Step p) {
+    if (p.t == 2) linear_window<2>(p);
+    else if (p.t == 3) linear_window<3>(p);
+    else if (p.t == 4) linear_window<4>(p);
+    else if (p.t == 5) linear_window<5>(p);
+    else if (p.t == 6) linear_window<6>(p);
 }
 
 extern "C" __global__ void linear(Step p) {
@@ -192,7 +227,7 @@ extern "C" __global__ void ple_gate(Step p) {
     for (unsigned j = threadIdx.x; j < 2048; j += 256) p.d[start+j] = gate * p.c[j];
 }
 
-// Temporal convolution. One 8-entry ring (3 history + speculative suffix) per dilation phase per channel.
+// Temporal convolution. One 8-entry ring (3 history + up to 5 unaccepted inputs) per dilation phase per channel.
 // At position zero the whole history is logically zero, including after a sequence reset.
 extern "C" __global__ void conv(Step p) {
     unsigned col = ix(), dil = p.y;

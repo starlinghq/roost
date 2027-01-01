@@ -4,7 +4,7 @@ namespace Starlings.Roost.Worker.Rocm;
 
 internal sealed partial class Qwen4
 {
-    internal const int VerifyRows = 4;
+    internal const int VerifyRows = Strix.Qwen4Assets.VerifyRows;
     private const int ConvRing = 8;
     private const string DraftLayer = "mtp.layers.0.";
     private readonly bool _hasDraft;
@@ -18,6 +18,8 @@ internal sealed partial class Qwen4
     };
     private bool _speculate, _drafting, _verifying;
     private int _stateSlot;
+    private float[] _calibration = [];
+    private float _confidence;
     private DeviceSpan _draftResidual, _carry, _tokens, _best, _ids, _winner;
     private readonly Dictionary<string, (int K, int N, bool Experts)> _draftShapes = new(StringComparer.Ordinal);
 
@@ -26,6 +28,19 @@ internal sealed partial class Qwen4
     private void LoadDraft(string path)
     {
         using var draft = new HgnFile(path);
+        const string Calibration = "mtp.spec_cost.cal_g";
+        var bins = draft[Calibration];
+        if (bins.Storage != 1 || bins.Bytes != 50 * sizeof(float))
+        {
+            throw new InvalidDataException("Expected 50 greedy acceptance bins.");
+        }
+
+        _calibration = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(draft.Read(Calibration)).ToArray();
+        if (!Array.TrueForAll(_calibration, p => p is >= 0 and <= 1))
+        {
+            throw new InvalidDataException("Invalid greedy acceptance probabilities.");
+        }
+
         void Load(string name, uint type, params int[] shape)
         {
             string key = name + ".weight";
@@ -106,11 +121,23 @@ internal sealed partial class Qwen4
             input, _weights[name + ".weight"], output, _expertIds, x: k, y: n);
     }
 
-    private void TopOne(Span<int> result, int vocabulary = Vocab)
+    private void TopOne(Span<int> result, int vocabulary = Vocab, bool confidence = false)
     {
         Run("top_one", 256, _logits, default, _best, _ids, x: vocabulary);
         Run("top_one", 1, _best, _ids, default, _winner, x: 256);
-        _gpu.Download<int>(_winner, result);
+        if (confidence)
+        {
+            Run("draft_confidence", 1, _logits, _winner, x: vocabulary);
+            Span<int> packed = stackalloc int[2];
+            _gpu.Download<int>(_winner, packed);
+            result[0] = packed[0];
+            _confidence = BitConverter.Int32BitsToSingle(packed[1]);
+        }
+        else
+        {
+            _gpu.Download<int>(_winner, result);
+        }
+
         foreach (int id in result)
         {
             ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)id, (uint)Vocab);
@@ -133,7 +160,7 @@ internal sealed partial class Qwen4
         Run("mtp_carry", 32, _residual, _carry, x: tokens.Length - 1, recurrent: true);
     }
 
-    private int Draft(ReadOnlySpan<int> tokens, bool shifted, int position, bool score)
+    private int Draft(ReadOnlySpan<int> tokens, bool shifted, int position, bool score, bool confidence = false)
     {
         Span<float> ids = stackalloc float[tokens.Length];
         for (int i = 0; i < ids.Length; ++i)
@@ -174,7 +201,7 @@ internal sealed partial class Qwen4
             var head = _matrices["lm_head"] with { N = _draftVocab };
             _gpu.Project(head, _mixed, _logits, _rotated, _partial, 1);
             Span<int> token = stackalloc int[1];
-            TopOne(token, _draftVocab);
+            TopOne(token, _draftVocab, confidence);
             return token[0];
         }
         finally
@@ -187,7 +214,7 @@ internal sealed partial class Qwen4
     }
 
     // The draft proposes only. Every returned ID comes from a target row.
-    private int Propose(int first, Span<int> inputs)
+    private int Propose(int first, Span<int> inputs, out int width, bool adapt = false)
     {
         if (!_speculate || _position == 0 || inputs.Length is < 1 or > VerifyRows || inputs.Length > Capacity - _position)
         {
@@ -198,9 +225,24 @@ internal sealed partial class Qwen4
         int start = _position;
         int previous = _last;
         inputs[0] = first;
+        width = inputs.Length;
+        float rate = 1;
         for (int i = 1; i < inputs.Length; ++i)
         {
-            inputs[i] = Draft(inputs.Slice(i - 1, 1), true, start + i - 2, true);
+            bool more = adapt && i + 1 < inputs.Length;
+            inputs[i] = Draft(inputs.Slice(i - 1, 1), true, start + i - 2, true, more);
+            if (more)
+            {
+                // Approximate the probability that another draft row will be useful.
+                // Keep the row already proposed. Only the target chooses output IDs.
+                int bin = Math.Clamp((int)(_confidence * _calibration.Length), 0, _calibration.Length - 1);
+                rate *= _calibration[bin];
+                if (rate < 0.55f)
+                {
+                    width = i + 1;
+                    break;
+                }
+            }
         }
 
         if (inputs.Length == 1)
@@ -211,12 +253,14 @@ internal sealed partial class Qwen4
         return previous;
     }
 
-    internal int GreedyStep(int first, Span<int> result)
+    internal int GreedyStep(int first, Span<int> result, out int proposed)
     {
         ArgumentOutOfRangeException.ThrowIfGreaterThan(result.Length, VerifyRows);
         Span<int> inputs = stackalloc int[result.Length];
-        int previous = Propose(first, inputs);
-        ForwardCore(inputs, [], result);
+        int previous = Propose(first, inputs, out int width, true);
+        proposed = width - 1;
+        inputs = inputs[..width];
+        ForwardCore(inputs, [], result[..width]);
         int count = 1;
         while (count < inputs.Length && inputs[count] == result[count - 1])
         {
@@ -229,7 +273,7 @@ internal sealed partial class Qwen4
 
     internal int ProposeSampled(int first, Span<int> inputs, Span<float> logits)
     {
-        int previous = Propose(first, inputs);
+        int previous = Propose(first, inputs, out _);
         ForwardCore(inputs, logits, [], verifyScores: true);
         return previous;
     }

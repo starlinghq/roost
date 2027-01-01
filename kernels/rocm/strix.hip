@@ -176,6 +176,9 @@ extern "C" __global__ void ht4_codebook(float* table) {
 
 // One workgroup reads 128 consecutive output rows. Each 32-lane group loads
 // a 128-byte tile and shares the preceding 12 bits by shuffle, including wraparound.
+using F4 = float __attribute__((ext_vector_type(4)));
+__device__ inline F4 read4(const float* ptr) { return *reinterpret_cast<const F4*>(ptr); }
+
 template<bool Gate>
 __device__ inline void ht4_part(Ht4Params p) {
     const unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
@@ -194,11 +197,15 @@ __device__ inline void ht4_part(Ht4Params p) {
         unsigned previous = __shfl(word, (lane + 31) & 31, 32);
         Index stream = (Index(previous) << 32) | word;
         #pragma unroll
-        for (unsigned j = 0; j < 8; j += 2) {
-            unsigned a = unsigned(stream >> (28 - 4*j));
-            unsigned b = unsigned(stream >> (24 - 4*j));
-            acc0 = fmaf(pk16(a), input[t*16 + j], acc0);
-            acc1 = fmaf(pk16(b), input[t*16 + j + 1], acc1);
+        for (unsigned u = 0; u < 8; u += 4) {
+            F4 x = read4(input + t*16 + u);
+            #pragma unroll
+            for (unsigned j = 0; j < 4; j += 2) {
+                unsigned a = unsigned(stream >> (28 - 4*(u+j)));
+                unsigned b = unsigned(stream >> (24 - 4*(u+j)));
+                acc0 = fmaf(pk16(a), x[j], acc0);
+                acc1 = fmaf(pk16(b), x[j+1], acc1);
+            }
         }
     }
     float dot = acc0 + acc1;
@@ -214,32 +221,37 @@ extern "C" __global__ void ht4_dot(Ht4Params p) {
     else ht4_part<false>(p);
 }
 
-// Four consecutive prompt rows reuse each packed word and its eight decoded
+// Consecutive verification rows reuse each packed word and its eight decoded
 // trellis weights. Keep the two original per-row accumulation chains.
-extern "C" __global__ void ht4_dense4(Ht4Params p) {
+template<unsigned Rows>
+__device__ inline void dense_window(Ht4Params p) {
     unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-    unsigned tiles = p.k / 16, row = blockIdx.z * 4;
+    unsigned tiles = p.k / 16, row = blockIdx.z * Rows;
     const unsigned* band = p.packed + Index(blockIdx.x)*tiles*256 + wave*32 + lane;
     const float* input = p.rotated + Index(row)*p.k + (lane >= 16 ? 8 : 0);
-    float lo[4] = {}, hi[4] = {};
+    float lo[Rows] = {}, hi[Rows] = {};
     for (unsigned t = blockIdx.y; t < tiles; t += p.splits) {
         unsigned word = band[t*256];
         unsigned previous = __shfl(word, (lane + 31) & 31, 32);
         Index stream = (Index(previous) << 32) | word;
         #pragma unroll
-        for (unsigned j = 0; j < 8; j += 2) {
-            float a = pk16(unsigned(stream >> (28 - 4*j)));
-            float b = pk16(unsigned(stream >> (24 - 4*j)));
+        for (unsigned u = 0; u < 8; u += 4) {
+            float a = pk16(unsigned(stream >> (28 - 4*u)));
+            float b = pk16(unsigned(stream >> (24 - 4*u)));
+            float c = pk16(unsigned(stream >> (20 - 4*u)));
+            float d = pk16(unsigned(stream >> (16 - 4*u)));
             #pragma unroll
-            for (unsigned r = 0; r < 4; ++r) {
-                unsigned i = r*p.k + t*16 + j;
-                lo[r] = fmaf(a, input[i], lo[r]);
-                hi[r] = fmaf(b, input[i+1], hi[r]);
+            for (unsigned r = 0; r < Rows; ++r) {
+                F4 x = read4(input + r*p.k + t*16 + u);
+                lo[r] = fmaf(a, x[0], lo[r]);
+                hi[r] = fmaf(b, x[1], hi[r]);
+                lo[r] = fmaf(c, x[2], lo[r]);
+                hi[r] = fmaf(d, x[3], hi[r]);
             }
         }
     }
     #pragma unroll
-    for (unsigned r = 0; r < 4; ++r) {
+    for (unsigned r = 0; r < Rows; ++r) {
         float dot = lo[r] + hi[r];
         dot += __shfl_xor(dot, 16, 32);
         if (lane < 16) {
@@ -248,6 +260,12 @@ extern "C" __global__ void ht4_dense4(Ht4Params p) {
         }
     }
 }
+
+extern "C" __global__ void ht4_dense2(Ht4Params p) { dense_window<2>(p); }
+extern "C" __global__ void ht4_dense3(Ht4Params p) { dense_window<3>(p); }
+extern "C" __global__ void ht4_dense4(Ht4Params p) { dense_window<4>(p); }
+extern "C" __global__ void ht4_dense5(Ht4Params p) { dense_window<5>(p); }
+extern "C" __global__ void ht4_dense6(Ht4Params p) { dense_window<6>(p); }
 
 // Reuse a packed expert tile for matching routes across a four-token window.
 template<bool Gate, unsigned Rows>
@@ -274,14 +292,18 @@ __device__ inline void ht4_group(Ht4Params p, unsigned mask) {
         unsigned previous = __shfl(word,(lane+31)&31,32);
         Index stream = (Index(previous)<<32)|word;
         #pragma unroll
-        for (unsigned j = 0; j < 8; j += 2) {
-            float a = pk16(unsigned(stream >> (28-4*j)));
-            float b = pk16(unsigned(stream >> (24-4*j)));
+        for (unsigned u = 0; u < 8; u += 4) {
+            float a = pk16(unsigned(stream >> (28 - 4*u)));
+            float b = pk16(unsigned(stream >> (24 - 4*u)));
+            float c = pk16(unsigned(stream >> (20 - 4*u)));
+            float d = pk16(unsigned(stream >> (16 - 4*u)));
             #pragma unroll
-            for (unsigned r=0; r<Rows; ++r) {
-                unsigned i = input[r] + t*16 + j;
-                lo[r] = fmaf(a, p.rotated[i], lo[r]);
-                hi[r] = fmaf(b, p.rotated[i+1], hi[r]);
+            for (unsigned r = 0; r < Rows; ++r) {
+                F4 x = read4(p.rotated + input[r] + t*16 + u);
+                lo[r] = fmaf(a, x[0], lo[r]);
+                hi[r] = fmaf(b, x[1], hi[r]);
+                lo[r] = fmaf(c, x[2], lo[r]);
+                hi[r] = fmaf(d, x[3], hi[r]);
             }
         }
     }
