@@ -229,7 +229,7 @@ extern "C" __global__ void ht4_dot(Ht4Params p) {
 
 // Consecutive verification rows reuse each packed word and its eight decoded
 // trellis weights. Keep the two original per-row accumulation chains.
-template<unsigned Rows, bool Joined = false>
+template<unsigned Rows, bool Joined = false, bool Tail = false>
 __device__ inline void dense_window(Ht4Params p, unsigned first = 0) {
     unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     unsigned tiles = p.k / 16, row = blockIdx.z * Rows;
@@ -258,7 +258,8 @@ __device__ inline void dense_window(Ht4Params p, unsigned first = 0) {
             float d = pk16(unsigned(stream >> (16 - 4*u)));
             #pragma unroll
             for (unsigned r = 0; r < Rows; ++r) {
-                F4 x = read4(input + r*p.k + t*16 + u);
+                unsigned pos = Tail && row+r >= p.rows ? p.rows-row-1 : r;
+                F4 x = read4(input + pos*p.k + t*16 + u);
                 lo[r] = fmaf(a, x[0], lo[r]);
                 hi[r] = fmaf(b, x[1], hi[r]);
                 lo[r] = fmaf(c, x[2], lo[r]);
@@ -270,7 +271,7 @@ __device__ inline void dense_window(Ht4Params p, unsigned first = 0) {
     for (unsigned r = 0; r < Rows; ++r) {
         float dot = lo[r] + hi[r];
         dot += __shfl_xor(dot, 16, 32);
-        if (lane < 16) {
+        if (lane < 16 && (!Tail || row+r < p.rows)) {
             Index offset = (Index(row+r)*p.splits + blockIdx.y)*p.n;
             p.partial[offset + blockIdx.x*128 + wave*16 + lane] = dot;
         }
@@ -283,15 +284,19 @@ extern "C" __global__ void ht4_dense4(Ht4Params p) { dense_window<4>(p); }
 extern "C" __global__ void ht4_dense5(Ht4Params p) { dense_window<5>(p); }
 extern "C" __global__ void ht4_dense6(Ht4Params p) { dense_window<6>(p); }
 extern "C" __global__ void ht4_dense7(Ht4Params p) { dense_window<7>(p); }
+extern "C" __global__ void ht4_prompt(Ht4Params p) { dense_window<4,false,true>(p); }
 
 // Reuse a packed expert tile for matching routes across a four-token window.
 // The wide planner emits up to four one-based route IDs instead of a
-// 32-bit lane mask. Both the generic and fixed split paths consume it.
+// 32-bit lane mask. For 8 to 128
+// rows the two low bits encode the size modulo four. The leading
+// route is implicit and the next three use ten bits apiece.
 __device__ inline bool wide_plan(Ht4Params p) {
     return p.rows >= 5 && p.rows <= 7;
 }
 
 __device__ inline unsigned bundle_size(Ht4Params p, unsigned mask) {
+    if (p.rows >= 8 && p.rows <= 128) return ((mask - 1) & 3) + 1;
     if (!wide_plan(p)) return __builtin_popcount(mask);
     return mask < 256 ? 1 : mask < 65536 ? 2 : 4;
 }
@@ -322,7 +327,9 @@ __device__ inline void ht4_group(Ht4Params p, unsigned mask) {
     unsigned ids[Rows], input[Rows];
     #pragma unroll
     for (unsigned r=0; r<Rows; ++r) {
-        if (wide_plan(p)) {
+        if (p.rows >= 8 && p.rows <= 128) {
+            ids[r] = r && r < bundle_size(p,mask) ? (mask >> (10*r-8)) & 1023 : blockIdx.z;
+        } else if (wide_plan(p)) {
             ids[r] = mask ? (mask & 255)-1 : blockIdx.z;
             mask >>= 8;
         } else {

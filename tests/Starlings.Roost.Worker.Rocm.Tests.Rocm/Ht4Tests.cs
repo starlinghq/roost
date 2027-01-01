@@ -224,9 +224,14 @@ internal static class Ht4Tests
             RunMatrix(gpu, file, table, name, matrix, 1);
             if (matrix.Experts > 1 || name == "layers.0.linear_attn.in_proj_qkv")
             {
-                foreach (int rows in new[] { 2, 3, 4, 5, 6, 7, 28 })
+                foreach (int rows in new[] { 2, 3, 4, 5, 6, 7, 8, 15, 28, 31 })
                 {
                     RunMatrix(gpu, file, table, name, matrix, rows);
+                }
+
+                if (Qwen4.Chunk >= 128)
+                {
+                    RunMatrix(gpu, file, table, name, matrix, 128);
                 }
             }
         }
@@ -246,7 +251,7 @@ internal static class Ht4Tests
             for (int row = 0; row < rows; ++row)
             {
                 // In a four-token bundle, vary the number of matches per expert from 1 to 4.
-                int[] selection = [255, 0, 4 + (row % 4), 32 + row, 80 + (row / 2), 128 + (row / 3), 172 + row, 240];
+                int[] selection = [255, 0, 4 + (row % 4), 32 + row, 80 + (row / 2), 128 + (row / 3), 172 + (row % 64), 240];
                 for (int j = 0; j < active; ++j)
                 {
                     experts[(row * active) + j] = selection[(j + row) % active];
@@ -271,7 +276,7 @@ internal static class Ht4Tests
         if (active == 8)
         {
             groups = gpu.Allocate(tiles ? 8192UL : (ulong)experts.Length, DType.I32);
-            gpu.Enqueue(gpu.Lookup(tiles ? "wmma_plan" : rows is >= 5 and <= Qwen4.VerifyRows ? "window_plan" : "bundle"), 1, 1, new Qwen4.Step { A = ids.Address, B = groups.Address, T = rows });
+            gpu.Enqueue(gpu.Lookup(Qwen4.RoutePlanner(rows, tiles)), 1, 1, new Qwen4.Step { A = ids.Address, B = groups.Address, T = rows });
         }
 
         var input = gpu.Allocate((ulong)x.Length, DType.F32);

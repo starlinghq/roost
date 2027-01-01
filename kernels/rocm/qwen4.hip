@@ -84,7 +84,7 @@ __device__ inline float affine(const float* x, const float* packed, unsigned row
     return wave_sum(sum[0]);
 }
 
-// Five to seven verification rows share the Q8 loads in two groups.
+// Verification and prompt rows share Q8 loads in groups of four.
 // Map the short tail to the first live input and suppress its stores.
 extern "C" __global__ void mix_window_down(Step p) {
     constexpr unsigned Count = 4;
@@ -130,6 +130,19 @@ __device__ inline void mix_window(Step p) {
     for (unsigned t = 0; t < Rows; ++t) {
         float v = wave_sum(sum[t]);
         if (lane == 0) p.c[t*8192 + row] = v;
+    }
+}
+
+// Group ordinary prompt rows without rounding the products to FP16.
+// The last wave group can cover fewer than four positions.
+extern "C" __global__ void mix_prompt_up(Step p) {
+    unsigned row = ix() >> 5, first = blockIdx.y*4;
+    float sum[4] = {};
+    affine_rows<256,4,true>(p.a+first*256, p.b, row, sum, p.t-first);
+    #pragma unroll
+    for (unsigned t=0; t<4; ++t) {
+        float v = wave_sum(sum[t]);
+        if (!(threadIdx.x&31) && first+t < p.t) p.c[(first+t)*8192+row] = v;
     }
 }
 
@@ -914,6 +927,42 @@ extern "C" __global__ void window_plan(Step p) {
         }
         if (index < p.t*8) plan[index] = pack;
     }
+}
+
+// One block can see all 1,024 routes of a 128-token prompt chunk. Each
+// expert owns 32 masks. Emit a count and up to three more 10-bit route IDs
+// at the leading route, preserving the original per-token output slots.
+extern "C" __global__ void prompt_plan(Step p) {
+    __shared__ unsigned masks[32][256];
+    unsigned i = threadIdx.x;
+    auto plan = reinterpret_cast<unsigned*>(p.b);
+    unsigned words = (p.t+3)/4;
+    for (unsigned j=0; j<words; ++j) masks[j][i] = 0;
+    __syncthreads();
+    for (unsigned route=i; route<p.t*8; route+=256) {
+        unsigned expert = reinterpret_cast<const unsigned*>(p.a)[route];
+        if (expert < 256) atomicOr(&masks[route/32][expert], 1u << (route%32));
+    }
+    __syncthreads();
+    unsigned head = 0, count = 0, pack = 0;
+    for (unsigned j=0; j<words; ++j) {
+        unsigned m = masks[j][i];
+        while (m) {
+            unsigned id = 32*j + __builtin_ctz(m);
+            if (!count) head = id;
+            else {
+                pack |= id << (10*count-8);
+                plan[id] = 0;
+            }
+            if (++count == 4) {
+                // Count zero means four. Later route IDs are strictly positive.
+                plan[head] = pack;
+                count = pack = 0;
+            }
+            m &= m-1;
+        }
+    }
+    if (count) plan[head] = pack | count;
 }
 
 // Group equal expert IDs among 32 routes without reordering the reduction.
