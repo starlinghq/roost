@@ -242,7 +242,7 @@ internal static class Ht4Tests
         }
 
         var y = new float[n * experts.Length];
-        foreach (int splits in new[] { 1, 3, 8 })
+        foreach (int splits in new[] { 1, 3, 4, 8 })
         {
             Array.Fill(y, float.NaN);
             gpu.Upload<float>(output, y);
