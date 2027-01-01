@@ -109,7 +109,7 @@ struct Ht4Params {
     float* rotated;
     float* partial;
     float* output;
-    unsigned k, n, splits, gate_up, count;
+    unsigned k, n, splits, gate_up, count, active;
 };
 static_assert(sizeof(Ht4Params) == 88);
 
@@ -178,7 +178,7 @@ __device__ inline void ht4_part(Ht4Params p) {
     const unsigned within = wave + (Gate && band >= 4 ? 8 : 0);
     const unsigned* weights = p.packed + Index(expert)*p.n*(p.k / 8)
                             + Index(row)*pitch*tiles*32 + within*32 + lane;
-    const float* input = p.rotated + (Gate ? 0 : Index(blockIdx.z)*p.k) + (lane >= 16 ? 8 : 0);
+    const float* input = p.rotated + (Gate ? Index(blockIdx.z/p.active)*p.k : Index(blockIdx.z)*p.k) + (lane >= 16 ? 8 : 0);
     float acc0 = 0, acc1 = 0;
     for (unsigned t = blockIdx.y; t < tiles; t += p.splits) {
         unsigned word = weights[Index(t)*pitch*32];
@@ -203,6 +203,41 @@ __device__ inline void ht4_part(Ht4Params p) {
 extern "C" __global__ void ht4_dot(Ht4Params p) {
     if (p.gate_up) ht4_part<true>(p);
     else ht4_part<false>(p);
+}
+
+// Four consecutive prompt rows reuse each packed word and its eight decoded
+// trellis weights. Keep the two original per-row accumulation chains.
+extern "C" __global__ void ht4_dense4(Ht4Params p) {
+    unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    unsigned tiles = p.k / 16, row = blockIdx.z * 4;
+    const unsigned* band = p.packed + Index(blockIdx.x)*tiles*256 + wave*32 + lane;
+    const float* input = p.rotated + Index(row)*p.k + (lane >= 16 ? 8 : 0);
+    float lo[4] = {}, hi[4] = {};
+    for (unsigned t = blockIdx.y; t < tiles; t += p.splits) {
+        unsigned word = band[t*256];
+        unsigned previous = __shfl(word, (lane + 31) & 31, 32);
+        Index stream = (Index(previous) << 32) | word;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; j += 2) {
+            float a = pk16(unsigned(stream >> (28 - 4*j)));
+            float b = pk16(unsigned(stream >> (24 - 4*j)));
+            #pragma unroll
+            for (unsigned r = 0; r < 4; ++r) {
+                unsigned i = r*p.k + t*16 + j;
+                lo[r] = fmaf(a, input[i], lo[r]);
+                hi[r] = fmaf(b, input[i+1], hi[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned r = 0; r < 4; ++r) {
+        float dot = lo[r] + hi[r];
+        dot += __shfl_xor(dot, 16, 32);
+        if (lane < 16) {
+            Index offset = (Index(row+r)*p.splits + blockIdx.y)*p.n;
+            p.partial[offset + blockIdx.x*128 + wave*16 + lane] = dot;
+        }
+    }
 }
 
 extern "C" __global__ void ht4_output(Ht4Params p) {

@@ -23,9 +23,13 @@ internal static class Generate
 
             clock.Restart();
             model.Reset();
-            for (int i = 0; i < ids.Length; i++)
+            int chunk = request.RootElement.TryGetProperty("chunk", out var size) ? size.GetInt32() : Qwen4.Chunk;
+            ArgumentOutOfRangeException.ThrowIfLessThan(chunk, 1);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(chunk, Qwen4.Chunk);
+            for (int i = 0; i < ids.Length; i += chunk)
             {
-                model.Forward(ids[i], i == ids.Length - 1 ? logits : Span<float>.Empty);
+                int count = Math.Min(chunk, ids.Length - i);
+                model.Forward(ids.AsSpan(i, count), i + count == ids.Length ? logits : Span<float>.Empty);
             }
 
             var output = new List<int>();
