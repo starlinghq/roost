@@ -56,6 +56,14 @@ Select a model through the ordinary `model` field in a chat or completion reques
 
 The supported format is plain dense LoRA with a uniform rank of 1–256 within each adapter, multiplied by lora_alpha / r. A and B have shapes [r, K] and [N, r]. F32, F16 and BF16 weights expand to F32. Use the same Qwen4 base and tokenizer for training. Supported targets are the HT4 dense projections in self_attn, linear_attn and mlp.shared_expert, plus lm_head. Routed expert stacks, bias, DoRA, rank patterns, quantized adapter weights and replacing full modules are unsupported. Each safetensors file is limited to 1 GiB. Keep total expanded weights within the device memory budget. At most 32 adapters, 64 model aliases and 16 distinct factors per alias are accepted.
 
+Before restarting a running service, validate a prospective catalog against the checkpoint directory entries on the CPU. With the [hardware harness](../../src/Starlings.Roost.Worker.Rocm/HT4.md) built, run
+
+```bash
+dotnet "$app" --check-adapters "$MODEL" "$ADAPTER_DIRECTORY"
+```
+
+This command checks the manifest, reads the PEFT weights and validates the dense HT4 tensor shapes without opening a device. On success it prints the aliases, number of unique adapters and expanded FP32 factor bytes as JSON. Shared factors are counted once. This estimate excludes device allocation overhead and scratch space. The service still checks model digests and performs device allocation at startup.
+
 Run the hardware test project's `--peft` command for CPU-only checks of loader conversions, offsets, geometry, nonfinite values, changed files, invalid directories and unsupported options. On Radeon 8060S, two local rank-2 lm_head adapters trained on twelve synthetic tickets returned the intended labels on four held-out prompts. One used FP32 and the other FP16. The sum produced a third label set. Twenty-four sequential and sixteen overlapping one-token HTTP requests exercised base, each adapter and the stack. The base output repeated after switches. The worker serialized these requests. These fixtures test dispatch and isolation only.
 
 ## Optional speculation

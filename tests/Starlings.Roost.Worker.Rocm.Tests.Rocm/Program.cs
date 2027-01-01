@@ -1,5 +1,6 @@
 using Starlings.Roost.Abi;
 using Starlings.Roost.Ops;
+using System.Text.Json;
 
 namespace Starlings.Roost.Worker.Rocm.Tests;
 
@@ -10,6 +11,43 @@ internal static class Program
         if (args is ["--peft"])
         {
             AdapterTests.Run();
+            return;
+        }
+
+        if (args is ["--check-adapters", var weightsPath, var root])
+        {
+            try
+            {
+                using var file = new HgnFile(weightsPath);
+                var catalog = new Strix.AdapterCatalog(typeof(Program).Assembly.Location, root);
+                long bytes = 0;
+                foreach (var adapter in catalog.Files.Values)
+                {
+                    var pairs = Peft.Load(adapter, name =>
+                    {
+                        var matrix = file[name + ".weight"];
+                        if (matrix.Storage != 16 || matrix.Codec != 0x1308 || matrix.Shape.Length != 2)
+                        {
+                            throw new InvalidDataException($"No supported dense projection {name}.");
+                        }
+
+                        return (matrix.Shape[1], matrix.Shape[0]);
+                    });
+                    bytes = checked(bytes + pairs.Sum(p => (p.A.LongLength + p.B.LongLength) * sizeof(float)));
+                }
+
+                Console.WriteLine(JsonSerializer.Serialize(new
+                {
+                    models = catalog.Models, adapters = catalog.Files.Count, factorBytes = bytes,
+                }));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException
+                or ArgumentException or JsonException or InvalidOperationException or OverflowException or FormatException or KeyNotFoundException)
+            {
+                Console.Error.WriteLine($"Invalid adapter catalog: {ex.Message}");
+                Environment.ExitCode = 2;
+            }
+
             return;
         }
 
