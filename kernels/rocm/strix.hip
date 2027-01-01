@@ -224,10 +224,10 @@ extern "C" __global__ void ht4_dot(Ht4Params p) {
 // Consecutive verification rows reuse each packed word and its eight decoded
 // trellis weights. Keep the two original per-row accumulation chains.
 template<unsigned Rows>
-__device__ inline void dense_window(Ht4Params p) {
+__device__ inline void dense_window(Ht4Params p, unsigned first = 0) {
     unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     unsigned tiles = p.k / 16, row = blockIdx.z * Rows;
-    const unsigned* band = p.packed + Index(blockIdx.x)*tiles*256 + wave*32 + lane;
+    const unsigned* band = p.packed + Index(blockIdx.x-first)*tiles*256 + wave*32 + lane;
     const float* input = p.rotated + Index(row)*p.k + (lane >= 16 ? 8 : 0);
     float lo[Rows] = {}, hi[Rows] = {};
     for (unsigned t = blockIdx.y; t < tiles; t += p.splits) {
@@ -350,5 +350,59 @@ extern "C" __global__ void ht4_output(Ht4Params p) {
         unsigned col = i + 32*j;
         p.output[Index(blockIdx.y)*p.n + col] =
             a[j] * 0.08838834764831844f * float(p.right[Index(e)*p.n + col]);
+    }
+}
+
+// Dense projections sharing the same left transform can share a grid too.
+struct Segment {
+    const unsigned* packed;
+    const _Float16* right;
+    float* output;
+    unsigned first, n;
+};
+struct Joint {
+    Ht4Params p;
+    Segment a, b, c, d;
+};
+static_assert(sizeof(Joint) == 232);
+
+__device__ inline Segment segment(const Joint& j, unsigned col) {
+    if (col < j.b.first) return j.a;
+    if (col < j.c.first) return j.b;
+    return col < j.d.first ? j.c : j.d;
+}
+
+template<unsigned Rows>
+__device__ inline void ht4_join(Joint j) {
+    Segment s = segment(j, blockIdx.x * 128);
+    j.p.packed = s.packed;
+    j.p.k = 2048;
+    j.p.splits = 8;
+    dense_window<Rows>(j.p, s.first/128);
+}
+
+extern "C" __global__ void ht4_joint2(Joint j) { ht4_join<2>(j); }
+extern "C" __global__ void ht4_joint3(Joint j) { ht4_join<3>(j); }
+extern "C" __global__ void ht4_joint4(Joint j) { ht4_join<4>(j); }
+extern "C" __global__ void ht4_joint5(Joint j) { ht4_join<5>(j); }
+extern "C" __global__ void ht4_joint6(Joint j) { ht4_join<6>(j); }
+
+extern "C" __global__ void ht4_scatter(Joint j) {
+    unsigned i = (blockIdx.x * 8 + threadIdx.x / 32) * 128 + (threadIdx.x & 31);
+    if (i >= j.p.n) return;
+    Segment s = segment(j, i);
+    float a[4] = {};
+    #pragma unroll
+    for (unsigned part = 0; part < 8; ++part) {
+        const float* tmp = j.p.partial + (Index(blockIdx.y)*8 + part)*j.p.n + i;
+        #pragma unroll
+        for (unsigned r = 0; r < 4; ++r) a[r] += tmp[32*r];
+    }
+    hadamard(a);
+    #pragma unroll
+    for (unsigned r = 0; r < 4; ++r) {
+        unsigned col = i - s.first + 32*r;
+        s.output[Index(blockIdx.y)*s.n + col] =
+            a[r] * 0.08838834764831844f * float(s.right[col]);
     }
 }

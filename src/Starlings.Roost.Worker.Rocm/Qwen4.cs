@@ -11,6 +11,8 @@ internal sealed partial class Qwen4 : IDisposable
     internal static readonly int Chunk = Qwen4Assets.TokensPerStep;
     private int _rows = 1;
     private bool _tiledPrompt;
+    private bool _canJoin = true;
+    private bool Join => _canJoin && Window && !_drafting && _adapted is null;
     private bool Window => _verifying && _rows is >= 2 and <= VerifyRows;
     private bool UseTiles => _tiledPrompt && _rows >= 16;
     internal const int Vocab = 248320;
@@ -198,6 +200,15 @@ internal sealed partial class Qwen4 : IDisposable
             _weights.Add(name, buffer);
         }
 
+        void CheckLeft(string first, params string[] others)
+        {
+            var left = file.Read(first + ".suh");
+            foreach (var other in others)
+            {
+                _canJoin &= file.Read(other + ".suh").AsSpan().SequenceEqual(left);
+            }
+        }
+
         void Projection(string name, int n, int k, int count = 1)
         {
             var m = _gpu.LoadHt4(file, name);
@@ -243,6 +254,7 @@ internal sealed partial class Qwen4 : IDisposable
                 Weight(p + "q_norm.weight", 0, 256);
                 Weight(p + "k_norm.weight", 0, 256);
                 Projection(p + "indexer.index_qk_proj", 640, 2048);
+                CheckLeft(p + "q_proj", p + "k_proj", p + "v_proj", p + "indexer.index_qk_proj");
                 Weight(p + "indexer.q_layernorm.weight", 0, 128);
                 Weight(p + "indexer.k_layernorm.weight", 0, 128);
                 _indexed[i] = Alloc((Capacity / 4) * 128);
@@ -255,6 +267,7 @@ internal sealed partial class Qwen4 : IDisposable
                 string p = layer + "linear_attn.";
                 Projection(p + "in_proj_qkv", 8192, 2048);
                 Projection(p + "in_proj_z", 4096, 2048);
+                CheckLeft(p + "in_proj_qkv", p + "in_proj_z");
                 Projection(p + "out_proj", 2048, 4096);
                 Weight(p + "in_proj_a.weight", 5, 32, 2048);
                 Weight(p + "in_proj_b.weight", 5, 32, 2048);
@@ -271,6 +284,7 @@ internal sealed partial class Qwen4 : IDisposable
             Weight(mlp + "shared_expert_gate.weight", 5, 1, 2048);
             Projection(mlp + "shared_expert.gate_proj", 512, 2048);
             Projection(mlp + "shared_expert.up_proj", 512, 2048);
+            CheckLeft(mlp + "shared_expert.gate_proj", mlp + "shared_expert.up_proj");
             Projection(mlp + "shared_expert.down_proj", 2048, 512);
             Projection(mlp + "experts.gate_up_proj", 1024, 2048, 256);
             Projection(mlp + "experts.down_proj", 2048, 512, 256);
@@ -317,9 +331,17 @@ internal sealed partial class Qwen4 : IDisposable
         ApplyAdapter(name, matrix, input, output);
     }
 
-    private void Mix(string p, bool inject = true)
+    private void Mix(string p, bool inject = true, bool update = false)
     {
-        Run("grouped_norm", 4, _residual, _weights[p + "hc_norm.weight"], _normalized, x: 2048);
+        if (update)
+        {
+            Run("inject_norm", 4, _residual, _inject, _result, _weights[p + "hc_norm.weight"], _normalized);
+        }
+        else
+        {
+            Run("grouped_norm", 4, _residual, _weights[p + "hc_norm.weight"], _normalized, x: 2048);
+        }
+
         Run(UseTiles ? "wmma_down" : "mix_down", UseTiles ? (inject ? 3 : 2) : (inject ? 33 : 32), _normalized, _weights[p + "input_mix_weight_down.weight"], _low,
             inject ? _weights[p + "block_inject_weight.weight"] : default, _inject);
         bool window = _rows == 4 || Window;
@@ -342,8 +364,16 @@ internal sealed partial class Qwen4 : IDisposable
 
     private void Delta(string p, int i)
     {
-        Project(p + "in_proj_qkv", _mixed, _qkv);
-        Project(p + "in_proj_z", _mixed, _z);
+        if (Join)
+        {
+            _gpu.ProjectTogether(_mixed, _rotated, _partial, _rows,
+                _matrices[p + "in_proj_qkv"], _qkv, _matrices[p + "in_proj_z"], _z);
+        }
+        else
+        {
+            Project(p + "in_proj_qkv", _mixed, _qkv);
+            Project(p + "in_proj_z", _mixed, _z);
+        }
         Run("small", 8, _mixed, _weights[p + "in_proj_a.weight"], _a, _weights[p + "in_proj_b.weight"], _b);
         Run("conv", 32, _qkv, _weights[p + "conv1d.weight"], _history[i], _gate, x: _position, y: 1, recurrent: true);
         Run("delta_prepare", 32, _gate, _a, _b, _weights[p + "dt_bias"], _weights[p + "A_log"]);
@@ -355,16 +385,25 @@ internal sealed partial class Qwen4 : IDisposable
 
     private void Attention(string p, int i, bool cacheOnly = false)
     {
-        if (!cacheOnly)
+        if (Join)
         {
-            Project(p + "q_proj", _mixed, _qkv);
+            _gpu.ProjectTogether(_mixed, _rotated, _partial, _rows,
+                _matrices[p + "q_proj"], _qkv, _matrices[p + "k_proj"], _a,
+                _matrices[p + "v_proj"], _b, _matrices[p + "indexer.index_qk_proj"], _indexQk);
         }
+        else
+        {
+            if (!cacheOnly)
+            {
+                Project(p + "q_proj", _mixed, _qkv);
+            }
 
-        Project(p + "k_proj", _mixed, _a);
-        Project(p + "v_proj", _mixed, _b);
+            Project(p + "k_proj", _mixed, _a);
+            Project(p + "v_proj", _mixed, _b);
+            Project(p + "indexer.index_qk_proj", _mixed, _indexQk);
+        }
         Run("attention_prepare", cacheOnly ? 2 : 18, _qkv, _a, _b, _weights[p + "q_norm.weight"], _weights[p + "k_norm.weight"],
             _history[i], _state[i], x: _position, y: cacheOnly ? 16 : 0);
-        Project(p + "indexer.index_qk_proj", _mixed, _indexQk);
         Run("index_scatter", 1, _indexQk, _tail[i], x: _position, z: Qwen4Assets.IndexRing - 1);
         Run("index_prepare", cacheOnly ? 1 : 5, _indexQk, _weights[p + "indexer.q_layernorm.weight"],
             _weights[p + "indexer.k_layernorm.weight"], _tail[i], _indexed[i], x: _position, y: cacheOnly ? 4 : 0, z: Qwen4Assets.IndexRing - 1);
@@ -397,8 +436,16 @@ internal sealed partial class Qwen4 : IDisposable
         Project(p + "experts.gate_up_proj", _mixed, _gateUp);
         Run("gate_up", 16, _gateUp, _active);
         Project(p + "experts.down_proj", _active, _expertOut);
-        Project(p + "shared_expert.gate_proj", _mixed, _sharedGate);
-        Project(p + "shared_expert.up_proj", _mixed, _sharedUp);
+        if (Join)
+        {
+            _gpu.ProjectTogether(_mixed, _rotated, _partial, _rows,
+                _matrices[p + "shared_expert.gate_proj"], _sharedGate, _matrices[p + "shared_expert.up_proj"], _sharedUp);
+        }
+        else
+        {
+            Project(p + "shared_expert.gate_proj", _mixed, _sharedGate);
+            Project(p + "shared_expert.up_proj", _mixed, _sharedUp);
+        }
         Run("gate_up", 2, _sharedGate, _sharedUp, _shared);
         Project(p + "shared_expert.down_proj", _shared, _sharedOut);
         Run("small", 1, _mixed, _weights[p + "shared_expert_gate.weight"], _sharedWeight);
@@ -474,7 +521,7 @@ internal sealed partial class Qwen4 : IDisposable
                 Ple();
             }
 
-            Mix(layer + "attn_hyper_connection.");
+            Mix(layer + "attn_hyper_connection.", update: i > 1);
             if ((i % 4) == 3)
             {
                 Attention(layer + "self_attn.", i);
@@ -484,10 +531,12 @@ internal sealed partial class Qwen4 : IDisposable
                 Delta(layer + "linear_attn.", i);
             }
 
-            Run("inject", 32, _residual, _inject, _result);
-            Mix(layer + "mlp_hyper_connection.");
+            Mix(layer + "mlp_hyper_connection.", update: true);
             FeedForward(layer + "mlp.");
-            Run("inject", 32, _residual, _inject, _result);
+            if (i is 0 or 39)
+            {
+                Run("inject", 32, _residual, _inject, _result);
+            }
         }
 
         _stateSlot = 0;

@@ -8,7 +8,8 @@ internal readonly record struct Ht4Matrix(DeviceSpan Packed, DeviceSpan Left, De
 
 internal sealed unsafe partial class HipSession
 {
-    private readonly nint _htIn;
+    private readonly nint _htIn, _htScatter;
+    private readonly nint[] _htJoint;
     private readonly nint _htDot;
     private readonly nint _htGrouped;
     private readonly nint _htWmma;
@@ -133,5 +134,64 @@ internal sealed unsafe partial class HipSession
         }
 
         Enqueue(_htOut, (uint)(n + 1023L) / 1024, (uint)(active * rows), p);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Segment
+    {
+        internal nint Packed, Right, Output;
+        internal int First, N;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Joint
+    {
+        internal Ht4Params P;
+        internal Segment A, B, C, D;
+    }
+
+    internal void ProjectTogether(DeviceSpan input, DeviceSpan rotated, DeviceSpan partial, int rows,
+        Ht4Matrix a, DeviceSpan outA, Ht4Matrix b, DeviceSpan outB,
+        Ht4Matrix c = default, DeviceSpan outC = default, Ht4Matrix d = default, DeviceSpan outD = default)
+    {
+        CheckOwner();
+        int n = 0;
+        Segment Bind(Ht4Matrix m, DeviceSpan output)
+        {
+            int first = n;
+            if (m.N != 0)
+            {
+                if (m.K != 2048 || m.Experts != 1 || m.N < 0 || m.N % 128 != 0)
+                {
+                    throw new ArgumentException("Expected a dense HT4 group.");
+                }
+
+                Need(m.Packed, DType.U8, (ulong)m.N * 1024);
+                Need(m.Right, DType.U8, (ulong)m.N * 2);
+                Need(output, DType.F32, (ulong)m.N * (uint)rows);
+                n = checked(n + m.N);
+            }
+
+            return new Segment { Packed = m.Packed.Address, Right = m.Right.Address, Output = output.Address, First = first, N = m.N };
+        }
+
+        if (rows is < 2 or > 6 || a.N == 0 || b.N == 0)
+        {
+            throw new ArgumentException("Invalid joint verification geometry.");
+        }
+
+        var packet = new Joint { A = Bind(a, outA), B = Bind(b, outB), C = Bind(c, outC), D = Bind(d, outD) };
+        Need(input, DType.F32, (ulong)rows * 2048);
+        Need(a.Left, DType.U8, 4096);
+        Need(rotated, DType.F32, (ulong)rows * 2048);
+        Need(partial, DType.F32, (ulong)n * (uint)rows * 8);
+        packet.P = new Ht4Params
+        {
+            Input = input.Address, Left = a.Left.Address, Rotated = rotated.Address, Partial = partial.Address,
+            K = 2048, N = n, Splits = 8, Count = 1, Active = 1, Rows = rows,
+        };
+        Enqueue(_htIn, 2, (uint)rows, packet.P);
+        Enqueue(_htJoint[rows - 2], (uint)n / 128, 8, packet);
+        Enqueue(_htScatter, (uint)(n + 1023L) / 1024, (uint)rows, packet);
     }
 }
