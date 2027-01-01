@@ -151,17 +151,23 @@ extern "C" __global__ void mix_up(Step p) {
     if (!(threadIdx.x & 31)) p.c[row] = sum;
 }
 
-// BF16 linear weights are interleaved by 32-column wave tiles at load time.
+using Bf4 = unsigned short __attribute__((ext_vector_type(4)));
+
+// Each wave loads four columns per lane from a 128-column tile.
 template<unsigned Rows>
 __device__ inline void linear_window(Step p) {
     unsigned row = ix() >> 5, lane = threadIdx.x & 31;
     if (row >= p.y) return;
     float sum[Rows] = {};
-    #pragma unroll 4
-    for (unsigned j = lane; j < 2048; j += 32) {
-        float w = bf(p.b, (j/32)*(p.y*32) + row*32 + lane);
+    #pragma unroll 2
+    for (unsigned j = lane; j < 2048; j += 128) {
+        Bf4 v = reinterpret_cast<const Bf4*>(p.b)[((j/128)*p.y + row)*32 + lane];
         #pragma unroll
-        for (unsigned r=0; r<Rows; ++r) sum[r] = fmaf(p.a[j+r*2048], w, sum[r]);
+        for (unsigned i=0; i<4; ++i) {
+            float w = __builtin_bit_cast(float, unsigned(v[i]) << 16);
+            #pragma unroll
+            for (unsigned r=0; r<Rows; ++r) sum[r] = fmaf(p.a[j+i*32+r*2048], w, sum[r]);
+        }
     }
     #pragma unroll
     for (unsigned r=0; r<Rows; ++r) {
@@ -185,9 +191,14 @@ extern "C" __global__ void linear(Step p) {
     unsigned row = ix() >> 5, lane = threadIdx.x & 31;
     if (row >= p.y) return;
     float sum = 0.f;
-    #pragma unroll 8
-    for (unsigned j = lane; j < 2048; j += 32) {
-        sum = fmaf(p.a[j], bf(p.b, (j/32)*(p.y*32) + row*32 + lane), sum);
+    #pragma unroll 2
+    for (unsigned j = lane; j < 2048; j += 128) {
+        Bf4 v = reinterpret_cast<const Bf4*>(p.b)[((j/128)*p.y + row)*32 + lane];
+        #pragma unroll
+        for (unsigned i=0; i<4; ++i) {
+            float w = __builtin_bit_cast(float, unsigned(v[i]) << 16);
+            sum = fmaf(p.a[j+i*32], w, sum);
+        }
     }
     sum = wave_sum(sum);
     if (!lane) p.c[row] = sum;
@@ -260,6 +271,33 @@ extern "C" __global__ void mix_streams(Step p) {
     #pragma unroll
     for (unsigned j = col; j < 8192; j += 2048) sum += p.a[j] * sigmoid(p.b[j]);
     p.c[col] = sum * 0.25f;
+}
+
+// Keep the mixed vector for the small DeltaNet projections and rotate
+// each 128-column segment directly into the joint projection input.
+extern "C" __global__ void mix_rotate(Step p) {
+    unsigned lane = threadIdx.x & 31;
+    unsigned base = (blockIdx.x*8 + threadIdx.x/32)*128 + lane;
+    unsigned row = blockIdx.y;
+    const _Float16* left = reinterpret_cast<const _Float16*>(p.d);
+    float a[4];
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned col = base+32*j;
+        float sum = 0.f;
+        #pragma unroll
+        for (unsigned r = 0; r < 4; ++r) {
+            unsigned i = (row*4+r)*2048+col;
+            sum += p.a[i]*sigmoid(p.b[i]);
+        }
+        float v = sum*0.25f;
+        p.c[row*2048+col] = v;
+        a[j] = v*float(left[col]);
+    }
+    hadamard(a);
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j)
+        p.e[row*2048+base+32*j] = a[j]*0.08838834764831844f;
 }
 
 extern "C" __global__ void inject(Step p) {

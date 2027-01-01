@@ -197,7 +197,7 @@ internal sealed partial class Qwen4 : IDisposable
             byte[] data = file.Read(name);
             if (format == 0 && shape is [256 or 2048 or 8192, 2048])
             {
-                data = HipSession.Interleave(data, shape[0], 64, 64);
+                data = PackLinear(data, shape[0]);
             }
 
             var buffer = _gpu.Allocate((ulong)data.Length, DType.U8);
@@ -342,7 +342,33 @@ internal sealed partial class Qwen4 : IDisposable
         ApplyAdapter(name, matrix, input, output);
     }
 
-    private void Mix(string p, bool inject = true, bool update = false)
+    // Tile the 2,048 input columns so each lane can read the next four
+    // BF16 weights together while preserving its original scalar order.
+    internal static byte[] PackLinear(byte[] source, int n)
+    {
+        if (n <= 0 || source.Length != (long)n * 2048 * sizeof(ushort))
+        {
+            throw new InvalidDataException("Invalid BF16 projection geometry.");
+        }
+
+        byte[] result = GC.AllocateUninitializedArray<byte>(source.Length);
+        var src = MemoryMarshal.Cast<byte, ushort>(source);
+        var dst = MemoryMarshal.Cast<byte, ushort>(result.AsSpan());
+        for (int tile = 0; tile < 16; ++tile)
+        {
+            for (int row = 0; row < n; ++row)
+            {
+                for (int j = 0; j < 128; ++j)
+                {
+                    dst[((tile * n + row) * 128) + ((j % 32) * 4) + (j / 32)] = src[(row * 2048) + (tile * 128) + j];
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private void Mix(string p, bool inject = true, bool update = false, bool joint = false)
     {
         if (update)
         {
@@ -360,7 +386,10 @@ internal sealed partial class Qwen4 : IDisposable
         bool window = _rows == 4 || Window;
         Run(window ? "mix_window_up" : UseTiles ? "wmma_up" : "mix_up", UseTiles ? 64 : 1024,
             _low, _weights[p + "input_mix_weight_up.weight"], _gate, recurrent: window);
-        Run("mix_streams", 8, _normalized, _gate, _mixed);
+        if (!joint)
+        {
+            Run("mix_streams", 8, _normalized, _gate, _mixed);
+        }
     }
 
     private void Ple()
@@ -379,7 +408,7 @@ internal sealed partial class Qwen4 : IDisposable
     {
         if (Join)
         {
-            _gpu.ProjectTogether(_mixed, _rotated, _partial, _rows,
+            _gpu.ProjectTogether(_normalized, _gate, _mixed, _rotated, _partial, _rows,
                 _matrices[p + "in_proj_qkv"], _qkv, _matrices[p + "in_proj_z"], _z);
             _gpu.PrepareDelta(new HipSession.DeltaInputs
             {
@@ -420,7 +449,7 @@ internal sealed partial class Qwen4 : IDisposable
     {
         if (Join)
         {
-            _gpu.ProjectTogether(_mixed, _rotated, _partial, _rows,
+            _gpu.ProjectTogether(_normalized, _gate, _mixed, _rotated, _partial, _rows,
                 _matrices[p + "q_proj"], _qkv, _matrices[p + "k_proj"], _a,
                 _matrices[p + "v_proj"], _b, _matrices[p + "indexer.index_qk_proj"], _indexQk);
         }
@@ -570,7 +599,7 @@ internal sealed partial class Qwen4 : IDisposable
                 Ple();
             }
 
-            Mix(layer + "attn_hyper_connection.", update: i > 1);
+            Mix(layer + "attn_hyper_connection.", update: i > 1, joint: Join);
             if ((i % 4) == 3)
             {
                 Attention(layer + "self_attn.", i);

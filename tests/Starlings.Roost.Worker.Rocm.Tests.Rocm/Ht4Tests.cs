@@ -137,8 +137,34 @@ internal static class Ht4Tests
         return result;
     }
 
+    // Compare the vector address used by the GPU with the original
+    // strided walk through three distinct rows.
+    private static void CheckLinearLayout()
+    {
+        const int Rows = 3;
+        byte[] input = new byte[Rows * 2048 * sizeof(ushort)];
+        var words = MemoryMarshal.Cast<byte, ushort>(input.AsSpan());
+        for (int i = 0; i < words.Length; ++i)
+        {
+            words[i] = (ushort)i;
+        }
+
+        var bytes = Qwen4.PackLinear(input, Rows);
+        var packed = MemoryMarshal.Cast<byte, ushort>(bytes.AsSpan());
+        for (int i = 0; i < packed.Length; ++i)
+        {
+            int tile = (i / 128) / Rows, row = (i / 128) % Rows;
+            int lane = (i / 4) % 32, column = (tile * 128) + lane + ((i % 4) * 32);
+            if (packed[i] != words[(row * 2048) + column])
+            {
+                throw new InvalidDataException($"Changed BF16 weight at {i}.");
+            }
+        }
+    }
+
     internal static void Run(HipSession gpu, string checkpoint, bool tiles = false)
     {
+        CheckLinearLayout();
         using var file = new HgnFile(checkpoint);
         CheckRouter(gpu);
         var table = Codebook();
@@ -160,7 +186,7 @@ internal static class Ht4Tests
         })
         {
             var matrix = gpu.LoadHt4(file, name);
-            if (matrix.InterleavedBands != (matrix.Experts == 1 && name != "lm_head"))
+            if (matrix.InterleavedBands != (!matrix.GateUp && name != "lm_head"))
             {
                 throw new InvalidDataException($"Unexpected tile order for {name}.");
             }
@@ -175,7 +201,8 @@ internal static class Ht4Tests
                 int bands = matrix.N / 128, inputTiles = matrix.K / 16;
                 for (int i = 0; i < device.Length / 1024; ++i)
                 {
-                    int offset = (((i % bands) * inputTiles) + (i / bands)) * 1024;
+                    int local = i % (bands * inputTiles);
+                    int offset = (i - local + ((local % bands) * inputTiles) + (local / bands)) * 1024;
                     if (!device.AsSpan(i * 1024, 1024).SequenceEqual(original.AsSpan(offset, 1024)))
                     {
                         throw new InvalidDataException($"Changed tile {i} in {name}.");
