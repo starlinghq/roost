@@ -139,6 +139,14 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
                     else
                     {
                         _count = model.GreedyStep(_expected, _verified.AsSpan(0, width), out _);
+                        // A future verification needs two slots to use a
+                        // proposal. Never schedule past an accepted stop.
+                        if (Qwen4.Capacity - model.Position >= 2
+                            && (sequence.MaxNewTokensLeft == 0 || sequence.MaxNewTokensLeft >= _count + 2)
+                            && !_verified.AsSpan(0, _count).ContainsAny(step.StopIds.AsSpan(sequence.StopStart, sequence.StopCount)))
+                        {
+                            model.QueueDraft(_verified[_count - 1]);
+                        }
                     }
 
                     _next = 0;

@@ -539,6 +539,7 @@ internal sealed partial class Qwen4 : IDisposable
 
         _speculate = speculate && _hasDraft && slot == -1;
         _traceBank = _acceptedUpdates = 0;
+        _queued = -1;
         _adapted = slot == -1 ? null : _selections[slot];
         _position = 0;
         _previous = _last = Eos;
@@ -567,6 +568,11 @@ internal sealed partial class Qwen4 : IDisposable
         foreach (int token in tokens)
         {
             ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)token, (uint)Vocab);
+        }
+
+        if (_queued >= 0)
+        {
+            throw new InvalidOperationException("Consume or discard the pending draft before a target step.");
         }
 
         if (_position == 0)

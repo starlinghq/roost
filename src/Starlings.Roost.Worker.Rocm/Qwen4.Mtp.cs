@@ -20,10 +20,15 @@ internal sealed partial class Qwen4
     private int _traceBank, _acceptedUpdates;
     private float[] _calibration = [];
     private float _confidence;
+    private int _queued = -1;
     private DeviceSpan _draftResidual, _carry, _tokens, _best, _ids, _winner;
     private readonly Dictionary<string, (int K, int N, bool Experts)> _draftShapes = new(StringComparer.Ordinal);
 
-    internal void DisableDrafting() => _speculate = false;
+    internal void DisableDrafting()
+    {
+        _queued = -1;
+        _speculate = false;
+    }
 
     private void LoadDraft(string path)
     {
@@ -128,11 +133,21 @@ internal sealed partial class Qwen4
 
     private void TopOne(Span<int> result, int vocabulary = Vocab, bool confidence = false)
     {
+        EnqueueTopOne(vocabulary, confidence);
+        FinishTopOne(result, confidence);
+    }
+
+    private void EnqueueTopOne(int vocabulary, bool confidence)
+    {
         // Draft scoring has one row. Use the second row of peak scratch
         // to carry the 256 local softmax sums into the winner reduction.
         var mass = confidence ? _best : default;
         Run("top_one", 256, _logits, default, _best, _ids, mass, x: vocabulary);
         Run("top_one", 1, _best, _ids, default, _winner, mass, x: 256);
+    }
+
+    private void FinishTopOne(Span<int> result, bool confidence)
+    {
         if (confidence)
         {
             Span<int> packed = stackalloc int[2];
@@ -167,7 +182,7 @@ internal sealed partial class Qwen4
         Run("mtp_carry", 32, _residual, _carry, x: tokens.Length - 1, recurrent: true);
     }
 
-    private int Draft(ReadOnlySpan<int> tokens, bool shifted, int position, bool score, bool confidence = false)
+    private int Draft(ReadOnlySpan<int> tokens, bool shifted, int position, bool score, bool confidence = false, bool enqueueOnly = false)
     {
         if (tokens.Length > 1)
         {
@@ -210,6 +225,12 @@ internal sealed partial class Qwen4
             // bands. A smaller draft shortlist never truncates the verifier.
             var head = _matrices["lm_head"] with { N = _draftVocab };
             _gpu.Project(head, _mixed, _logits, _rotated, _partial, 1);
+            if (enqueueOnly)
+            {
+                EnqueueTopOne(_draftVocab, true);
+                return -1;
+            }
+
             Span<int> token = stackalloc int[1];
             TopOne(token, _draftVocab, confidence);
             return token[0];
@@ -223,6 +244,22 @@ internal sealed partial class Qwen4
         }
     }
 
+    // After greedy acceptance we already know the next input. Launch
+    // the first proposal while the host drains verified IDs. This uses
+    // only draft state and scratch on the same stream. A reset discards
+    // the pending result before the next request can consume it.
+    internal void QueueDraft(int first)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)first, (uint)Vocab);
+        if (!_speculate || _queued != -1 || _position == 0 || Capacity - _position < 2)
+        {
+            throw new InvalidOperationException("No room for a pending draft.");
+        }
+
+        Draft([first], true, _position - 1, true, enqueueOnly: true);
+        _queued = first;
+    }
+
     // The draft proposes only. Every returned ID comes from a target row.
     private int Propose(int first, Span<int> inputs, out int width, bool adapt = false)
     {
@@ -232,6 +269,11 @@ internal sealed partial class Qwen4
         }
 
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)first, (uint)Vocab);
+        if (_queued >= 0 && (_queued != first || !adapt))
+        {
+            throw new InvalidOperationException("Unexpected pending draft.");
+        }
+
         int start = _position;
         int previous = _last;
         inputs[0] = first;
@@ -240,7 +282,16 @@ internal sealed partial class Qwen4
         for (int i = 1; i < inputs.Length; ++i)
         {
             bool more = adapt && i + 1 < inputs.Length;
-            inputs[i] = Draft(inputs.Slice(i - 1, 1), true, start + i - 2, true, more);
+            if (i == 1 && _queued >= 0)
+            {
+                FinishTopOne(inputs.Slice(1, 1), true);
+                _queued = -1;
+            }
+            else
+            {
+                inputs[i] = Draft(inputs.Slice(i - 1, 1), true, start + i - 2, true, more);
+            }
+
             if (more)
             {
                 // Approximate the probability that another draft row will be useful.
@@ -257,7 +308,12 @@ internal sealed partial class Qwen4
 
         if (inputs.Length == 1)
         {
-            Draft(inputs, true, start - 1, false);
+            if (_queued < 0)
+            {
+                Draft(inputs, true, start - 1, false);
+            }
+
+            _queued = -1;
         }
 
         return previous;
