@@ -11,12 +11,13 @@ internal sealed unsafe partial class HipSession
     private readonly nint _htIn;
     private readonly nint _htDot;
     private readonly nint _htOut;
+    private readonly nint _htDense4;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Ht4Params
     {
         internal nint Input, Packed, Left, Right, Experts, Rotated, Partial, Output;
-        internal int K, N, Splits, GateUp, Count;
+        internal int K, N, Splits, GateUp, Count, Active;
     }
 
     private DeviceSpan PutBytes(byte[] bytes)
@@ -54,12 +55,12 @@ internal sealed unsafe partial class HipSession
     // One dense vector or one group of active experts. A gate/up stack shares the input vector.
     // Other stacks read one input row per selected expert. Scratch is supplied by the caller.
     internal void Project(in Ht4Matrix matrix, DeviceSpan input, DeviceSpan output, DeviceSpan rotated,
-        DeviceSpan partial, int splits, DeviceSpan selected = default, int active = 1)
+        DeviceSpan partial, int splits, DeviceSpan selected = default, int active = 1, int rows = 1)
     {
         CheckOwner();
         int k = matrix.K, n = matrix.N, count = matrix.Experts;
         if (k <= 0 || k % 128 != 0 || n <= 0 || n % 128 != 0 || active < 1 || active > count
-            || active > 65535 || splits < 1 || splits > Math.Min(k / 16, 64)
+            || rows is < 1 or > 32 || (long)rows * active > 65535 || splits < 1 || splits > Math.Min(k / 16, 64)
             || (matrix.GateUp && (k != 2048 || n != 1024)))
         {
             throw new ArgumentException("Unsupported HT4 geometry.");
@@ -67,15 +68,15 @@ internal sealed unsafe partial class HipSession
 
         if (count > 1)
         {
-            Need(selected, DType.I32, (ulong)active);
+            Need(selected, DType.I32, (ulong)(active * rows));
         }
         else if (selected.Address != 0)
         {
             throw new ArgumentException("Dense matrices have no expert indices.", nameof(selected));
         }
 
-        ulong inputElements = (ulong)k * (uint)(matrix.GateUp ? 1 : active);
-        ulong resultElements = (ulong)n * (uint)active;
+        ulong inputElements = (ulong)k * (uint)(matrix.GateUp ? 1 : active) * (uint)rows;
+        ulong resultElements = (ulong)n * (uint)active * (uint)rows;
         Need(matrix.Packed, DType.U8, checked((ulong)k / 2 * (uint)n * (uint)count));
         Need(matrix.Left, DType.U8, checked(2UL * (uint)k * (uint)(matrix.GateUp ? 1 : count)));
         Need(matrix.Right, DType.U8, checked(2UL * (uint)n * (uint)count));
@@ -92,10 +93,18 @@ internal sealed unsafe partial class HipSession
         {
             Input = input.Address, Packed = matrix.Packed.Address, Left = matrix.Left.Address, Right = matrix.Right.Address,
             Experts = selected.Address, Rotated = rotated.Address, Partial = partial.Address, Output = output.Address,
-            K = k, N = n, Splits = splits, GateUp = matrix.GateUp ? 1 : 0, Count = count,
+            K = k, N = n, Splits = splits, GateUp = matrix.GateUp ? 1 : 0, Count = count, Active = active,
         };
-        Enqueue(_htIn, (uint)(k + 1023L) / 1024, (uint)(matrix.GateUp ? 1 : active), p);
-        Enqueue(_htDot, (uint)n / 128, (uint)splits, p, (uint)active);
-        Enqueue(_htOut, (uint)(n + 1023L) / 1024, (uint)active, p);
+        Enqueue(_htIn, (uint)(k + 1023L) / 1024, (uint)(matrix.GateUp ? 1 : active) * (uint)rows, p);
+        if (count == 1 && rows % 4 == 0)
+        {
+            Enqueue(_htDense4, (uint)n / 128, (uint)splits, p, (uint)rows / 4);
+        }
+        else
+        {
+            Enqueue(_htDot, (uint)n / 128, (uint)splits, p, (uint)(active * rows));
+        }
+
+        Enqueue(_htOut, (uint)(n + 1023L) / 1024, (uint)(active * rows), p);
     }
 }

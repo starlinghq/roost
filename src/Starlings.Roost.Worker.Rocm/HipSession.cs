@@ -42,6 +42,7 @@ internal sealed unsafe partial class HipSession : IDisposable
             _expand = Lookup("lora_expand");
             _htIn = Lookup("ht4_input");
             _htDot = Lookup("ht4_dot");
+            _htDense4 = Lookup("ht4_dense4");
             _htOut = Lookup("ht4_output");
         }
         catch

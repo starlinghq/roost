@@ -8,6 +8,8 @@ namespace Starlings.Roost.Worker.Rocm;
 // A model owns its session and one sequence slot. Starting at position zero resets recurrent state.
 internal sealed partial class Qwen4 : IDisposable
 {
+    internal const int Chunk = Qwen4Assets.TokensPerStep;
+    private int _rows = 1;
     internal const int Vocab = 248320;
     internal const int Capacity = Qwen4Assets.Blocks * Qwen4Assets.BlockSize;
     private const int Eos = 248044;
@@ -24,7 +26,7 @@ internal sealed partial class Qwen4 : IDisposable
     private readonly DeviceSpan[] _history = new DeviceSpan[40];
     private readonly ulong[] _multipliers, _offsets, _sizes;
     private readonly float[] _fp8 = new float[256];
-    private readonly float[] _embedding = new float[2048];
+    private readonly float[] _embedding = new float[2049 * Chunk];
     private readonly DeviceSpan _residual, _normalized, _low, _gate, _inject, _mixed;
     private readonly DeviceSpan _qkv, _z, _a, _b, _values, _result, _tableRow, _pleHistory;
     private readonly DeviceSpan _logits, _rotated, _partial;
@@ -53,36 +55,36 @@ internal sealed partial class Qwen4 : IDisposable
             _gpu = new HipSession();
             try
             {
-                _indexQk = Alloc(640);
-                _scores = Alloc(Capacity / 4);
-                _chosen = _gpu.Allocate(513, DType.I32);
-                _rotated = Alloc(16384);
-                _partial = Alloc(Vocab);
-                _residual = Alloc(8192);
-                _normalized = Alloc(8192);
-                _low = Alloc(256);
-                _gate = Alloc(8192);
-                _inject = Alloc(4);
-                _mixed = Alloc(2048);
-                _result = Alloc(2048);
-                _qkv = Alloc(8192);
-                _z = Alloc(4096);
-                _a = Alloc(512);
-                _b = Alloc(512);
-                _values = Alloc(4096);
-                _tableRow = Alloc(2048);
+                _indexQk = Alloc(640 * Chunk);
+                _scores = Alloc((Capacity / 4) * Chunk);
+                _chosen = _gpu.Allocate(513 * Chunk, DType.I32);
+                _rotated = Alloc(16384 * Chunk);
+                _partial = Alloc(Math.Max(Vocab, 16384 * 8 * Chunk));
+                _residual = Alloc(8192 * Chunk);
+                _normalized = Alloc(8192 * Chunk);
+                _low = Alloc(256 * Chunk);
+                _gate = Alloc(8192 * Chunk);
+                _inject = Alloc(4 * Chunk);
+                _mixed = Alloc(2048 * Chunk);
+                _result = Alloc(2048 * Chunk);
+                _qkv = Alloc(8192 * Chunk);
+                _z = Alloc(4096 * Chunk);
+                _a = Alloc(512 * Chunk);
+                _b = Alloc(512 * Chunk);
+                _values = Alloc(4096 * Chunk);
+                _tableRow = Alloc(2049 * Chunk);
                 _pleHistory = Alloc(8192 * 9);
-                _expertIds = _gpu.Allocate(8, DType.I32);
-                _expertGates = Alloc(256);
-                _expertWeights = Alloc(8);
-                _gateUp = Alloc(8192);
-                _active = Alloc(4096);
-                _expertOut = Alloc(16384);
-                _sharedGate = Alloc(512);
-                _sharedUp = Alloc(512);
-                _shared = Alloc(512);
-                _sharedOut = Alloc(2048);
-                _sharedWeight = Alloc(1);
+                _expertIds = _gpu.Allocate(8 * Chunk, DType.I32);
+                _expertGates = Alloc(256 * Chunk);
+                _expertWeights = Alloc(8 * Chunk);
+                _gateUp = Alloc(8192 * Chunk);
+                _active = Alloc(4096 * Chunk);
+                _expertOut = Alloc(16384 * Chunk);
+                _sharedGate = Alloc(512 * Chunk);
+                _sharedUp = Alloc(512 * Chunk);
+                _shared = Alloc(512 * Chunk);
+                _sharedOut = Alloc(2048 * Chunk);
+                _sharedWeight = Alloc(1 * Chunk);
                 _logits = Alloc(Vocab);
                 const string Ngrams = "layers.1.ple.ple_embedding.";
                 _multipliers = Numbers(file, Ngrams + "layer_multipliers", 3);
@@ -142,7 +144,7 @@ internal sealed partial class Qwen4 : IDisposable
         }
     }
 
-    private void Gather(int token)
+    private void Gather(int token, int index)
     {
         Span<byte> bytes = stackalloc byte[128];
         ulong hash = ((ulong)token * _multipliers[0]) ^ ((ulong)_last * _multipliers[1]);
@@ -157,11 +159,13 @@ internal sealed partial class Qwen4 : IDisposable
             _table.ReadSlice(Table, checked((long)row * 128), bytes);
             for (int j = 0; j < bytes.Length; j++)
             {
-                _embedding[(i * 128) + j] = _fp8[bytes[j]];
+                _embedding[(index * 2048) + (i * 128) + j] = _fp8[bytes[j]];
             }
         }
 
-        _gpu.Upload<float>(_tableRow, _embedding);
+        _embedding[(_rows * 2048) + index] = token;
+        _previous = _last;
+        _last = token;
     }
 
     private void LoadWeights(HgnFile file)
@@ -228,7 +232,7 @@ internal sealed partial class Qwen4 : IDisposable
                 Weight(p + "indexer.q_layernorm.weight", 0, 128);
                 Weight(p + "indexer.k_layernorm.weight", 0, 128);
                 _indexed[i] = Alloc((Capacity / 4) * 128);
-                _tail[i] = Alloc(128);
+                _tail[i] = Alloc(64 * 128);
                 _history[i] = Alloc(Capacity * 512);
                 _state[i] = Alloc(Capacity * 512);
             }
@@ -264,7 +268,7 @@ internal sealed partial class Qwen4 : IDisposable
 
     private void Run(string name, int blocks, DeviceSpan a, DeviceSpan b = default, DeviceSpan c = default,
         DeviceSpan d = default, DeviceSpan e = default, DeviceSpan f = default, DeviceSpan g = default,
-        int x = 0, int y = 0, int z = 0, int t = 0)
+        int x = 0, int y = 0, bool recurrent = false)
     {
         if (!_functions.TryGetValue(name, out var function))
         {
@@ -272,10 +276,10 @@ internal sealed partial class Qwen4 : IDisposable
             _functions.Add(name, function);
         }
 
-        _gpu.Enqueue(function, (uint)blocks, 1, new Step
+        _gpu.Enqueue(function, (uint)blocks, recurrent ? 1u : (uint)_rows, new Step
         {
             A = a.Address, B = b.Address, C = c.Address, D = d.Address, E = e.Address, F = f.Address,
-            G = g.Address, X = x, Y = y, Z = z, T = t,
+            G = g.Address, X = x, Y = y, T = _rows,
         });
     }
 
@@ -284,7 +288,7 @@ internal sealed partial class Qwen4 : IDisposable
         var matrix = _matrices[name];
         bool experts = matrix.Experts > 1;
         int split = matrix.N == Vocab ? 1 : matrix.K <= 512 ? 4 : 8;
-        _gpu.Project(matrix, input, output, _rotated, _partial, split, experts ? _expertIds : default, experts ? 8 : 1);
+        _gpu.Project(matrix, input, output, _rotated, _partial, split, experts ? _expertIds : default, experts ? 8 : 1, _rows);
         ApplyAdapter(name, matrix, input, output);
     }
 
@@ -306,7 +310,7 @@ internal sealed partial class Qwen4 : IDisposable
         Run("grouped_norm", 4, _residual, _weights[P + "norm_query.weight"], _gate, x: 2048);
         Run("ple_gate", 4, _normalized, _gate, _result, _qkv);
         Run("grouped_norm", 4, _qkv, _weights[P + "norm_conv.weight"], _normalized, x: 2048);
-        Run("conv", 32, _normalized, _weights[P + "conv1d.weight"], _pleHistory, _residual, _qkv, x: _position, y: 3);
+        Run("conv", 32, _normalized, _weights[P + "conv1d.weight"], _pleHistory, _residual, _qkv, x: _position, y: 3, recurrent: true);
     }
 
     private void Delta(string p, int i)
@@ -314,9 +318,9 @@ internal sealed partial class Qwen4 : IDisposable
         Project(p + "in_proj_qkv", _mixed, _qkv);
         Project(p + "in_proj_z", _mixed, _z);
         Run("small", 8, _mixed, _weights[p + "in_proj_a.weight"], _a, _weights[p + "in_proj_b.weight"], _b);
-        Run("conv", 32, _qkv, _weights[p + "conv1d.weight"], _history[i], _gate, x: _position, y: 1);
+        Run("conv", 32, _qkv, _weights[p + "conv1d.weight"], _history[i], _gate, x: _position, y: 1, recurrent: true);
         Run("delta_prepare", 32, _gate, _a, _b, _weights[p + "dt_bias"], _weights[p + "A_log"]);
-        Run("delta_update", 512, _gate, _a, _b, _state[i], _values, x: _position);
+        Run("delta_update", 512, _gate, _a, _b, _state[i], _values, x: _position, recurrent: true);
         Run("grouped_norm", 32, _values, _weights[p + "norm.weight"], _normalized, _z, x: 128, y: 1);
         Project(p + "out_proj", _normalized, _result);
     }
@@ -329,17 +333,17 @@ internal sealed partial class Qwen4 : IDisposable
         Run("attention_prepare", 18, _qkv, _a, _b, _weights[p + "q_norm.weight"], _weights[p + "k_norm.weight"],
             _history[i], _state[i], x: _position);
         Project(p + "indexer.index_qk_proj", _mixed, _indexQk);
+        Run("index_scatter", 1, _indexQk, _tail[i], x: _position);
         Run("index_prepare", 5, _indexQk, _weights[p + "indexer.q_layernorm.weight"],
             _weights[p + "indexer.k_layernorm.weight"], _tail[i], _indexed[i], x: _position);
-        int groups = (_position + 1) / 4;
+        int groups = (_position + _rows) / 4;
         if (groups > 512)
         {
-            Run("index_score", (groups + 7) / 8, _indexQk, _indexed[i], _scores, x: groups);
-            Run("index_select", 1, _scores, _chosen, x: groups);
+            Run("index_score", (groups + 7) / 8, _indexQk, _indexed[i], _scores, x: _position);
+            Run("index_select", 1, _scores, _chosen, x: _position);
         }
 
-        int last = groups > 512 ? 2047 + ((_position + 1) % 4) : _position;
-        Run("attention", 16, _qkv, _history[i], _state[i], _values, groups > 512 ? _chosen : default, x: last);
+        Run("attention", 16, _qkv, _history[i], _state[i], _values, _chosen, x: _position);
         Project(p + "o_proj", _values, _result);
     }
 
@@ -370,16 +374,29 @@ internal sealed partial class Qwen4 : IDisposable
         _previous = _last = Eos;
     }
 
-    internal void Forward(int token, Span<float> logits)
+    internal void Forward(int token, Span<float> logits) => Forward([token], logits);
+
+    internal void Forward(ReadOnlySpan<int> tokens, Span<float> logits)
     {
-        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)token, (uint)Vocab);
-        if (_position >= Capacity || (!logits.IsEmpty && logits.Length != Vocab))
+        if (tokens.Length is < 1 or > Chunk || _position > Capacity - tokens.Length
+            || (!logits.IsEmpty && logits.Length != Vocab))
         {
             throw new ArgumentException("Qwen4 position or output extent out of range.");
         }
 
-        Gather(token);
-        Run("embed", 8, _weights["embed_tokens.weight"], _residual, x: token);
+        foreach (int token in tokens)
+        {
+            ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)token, (uint)Vocab);
+        }
+
+        _rows = tokens.Length;
+        for (int i = 0; i < _rows; ++i)
+        {
+            Gather(tokens[i], i);
+        }
+
+        _gpu.Upload<float>(_tableRow, _embedding.AsSpan(0, _rows * 2049));
+        Run("embed", 8, _weights["embed_tokens.weight"], _residual, _tableRow, y: _rows * 2048);
         for (int i = 0; i < 40; ++i)
         {
             string layer = $"layers.{i}.";
@@ -406,14 +423,18 @@ internal sealed partial class Qwen4 : IDisposable
 
         if (!logits.IsEmpty)
         {
+            if (_rows > 1)
+            {
+                _rows = 1;
+                Run("last_row", 32, _residual, x: tokens.Length - 1);
+            }
+
             Mix("hyper_connection_mixer.", false);
             Project("lm_head", _mixed, _logits);
             _gpu.Download(_logits, logits);
         }
 
-        ++_position;
-        _previous = _last;
-        _last = token;
+        _position += tokens.Length;
     }
 
     public void Dispose()

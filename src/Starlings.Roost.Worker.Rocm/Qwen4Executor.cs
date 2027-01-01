@@ -84,11 +84,8 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
             return StepOutcome.Recoverable((int)PlanRejection.OutOfRange);
         }
 
-        for (int i = 0; i < sequence.TokenCount; ++i)
-        {
-            bool sample = sequence.Sample && i + 1 == sequence.TokenCount;
-            model.Forward(step.TokenIds[sequence.TokenStart + i], sample ? _logits : Span<float>.Empty);
-        }
+        model.Forward(step.TokenIds.AsSpan(sequence.TokenStart, sequence.TokenCount),
+            sequence.Sample ? _logits : Span<float>.Empty);
 
         var output = _sampler.Sample(step, sequence.Sample ? _logits : ReadOnlySpan<float>.Empty);
         return StepOutcome.Ok(StepResultWriter.Write(result, step, output.Tokens, output.Logprobs, default));

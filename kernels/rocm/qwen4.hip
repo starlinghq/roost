@@ -34,6 +34,8 @@ __device__ inline float q4c(const float* w, unsigned i, unsigned elements) {
 }
 
 extern "C" __global__ void embed(Step p) {
+    p.x = unsigned(p.c[p.y + blockIdx.y]);
+    p.b += blockIdx.y * 8192;
     unsigned j = ix();
     float v = q4c(p.a, p.x*2048 + j, 248320*2048);
     #pragma unroll
@@ -59,6 +61,9 @@ __device__ inline float affine(const float* x, const float* packed, unsigned row
 }
 
 extern "C" __global__ void mix_down(Step p) {
+    p.a += blockIdx.y * 8192;
+    p.c += blockIdx.y * 256;
+    p.e += blockIdx.y * 4;
     unsigned row = ix() >> 5;
     bool extra = row >= 256;
     if (extra && (!p.d || row >= 260)) return;
@@ -70,12 +75,16 @@ extern "C" __global__ void mix_down(Step p) {
 }
 
 extern "C" __global__ void mix_up(Step p) {
+    p.a += blockIdx.y * 256;
+    p.c += blockIdx.y * 8192;
     unsigned row = ix() >> 5;
     float sum = affine<256>(p.a, p.b, row);
     if (!(threadIdx.x & 31)) p.c[row] = sum;
 }
 
 extern "C" __global__ void linear(Step p) {
+    p.a += blockIdx.y * 2048;
+    p.c += blockIdx.y * p.y;
     unsigned row = ix() >> 5, lane = threadIdx.x & 31;
     if (row >= p.y) return;
     float sum = 0.f;
@@ -88,6 +97,9 @@ extern "C" __global__ void linear(Step p) {
 }
 
 extern "C" __global__ void small(Step p) {
+    p.a += blockIdx.y * 2048;
+    p.c += blockIdx.y * (p.d ? 512 : 1);
+    if (p.e) p.e += blockIdx.y * 512;
     unsigned row = ix() >> 5, lane = threadIdx.x & 31;
     if (row >= (p.d ? 64u : 1u)) return;
     const float* packed = row >= 32 ? p.d : p.b;
@@ -103,6 +115,10 @@ extern "C" __global__ void small(Step p) {
 
 // Groups are the four residual streams, the attention heads or the GDN value heads.
 extern "C" __global__ void grouped_norm(Step p) {
+    unsigned stride = p.x * gridDim.x;
+    p.a += blockIdx.y * stride;
+    p.c += blockIdx.y * stride;
+    if (p.d) p.d += blockIdx.y * stride;
     __shared__ float s[8];
     unsigned off = blockIdx.x * p.x;
     float ss = 0;
@@ -119,6 +135,9 @@ extern "C" __global__ void grouped_norm(Step p) {
 }
 
 extern "C" __global__ void mix_streams(Step p) {
+    p.a += blockIdx.y * 8192;
+    p.b += blockIdx.y * 8192;
+    p.c += blockIdx.y * 2048;
     unsigned col = ix();
     float sum = 0;
     #pragma unroll
@@ -127,11 +146,18 @@ extern "C" __global__ void mix_streams(Step p) {
 }
 
 extern "C" __global__ void inject(Step p) {
+    p.a += blockIdx.y * 8192;
+    p.b += blockIdx.y * 4;
+    p.c += blockIdx.y * 2048;
     unsigned i = ix();
     p.a[i] += 2.f * sigmoid(p.b[i/2048]) * p.c[i%2048];
 }
 
 extern "C" __global__ void ple_gate(Step p) {
+    p.a += blockIdx.y * 8192;
+    p.b += blockIdx.y * 8192;
+    p.c += blockIdx.y * 2048;
+    p.d += blockIdx.y * 8192;
     __shared__ float s[8];
     unsigned start = blockIdx.x*2048;
     float dot = 0;
@@ -145,20 +171,27 @@ extern "C" __global__ void ple_gate(Step p) {
 // At position zero the whole history is logically zero, including after a sequence reset.
 extern "C" __global__ void conv(Step p) {
     unsigned col = ix(), dil = p.y;
-    unsigned phase = p.x % dil, now = p.x / dil;
-    float sum = p.a[col] * bf(p.b, col*4 + 3);
-    #pragma unroll
-    for (unsigned lag = 1; lag <= 3; lag++) {
-        unsigned row = phase*3 + (now + 3 - lag)%3;
-        if (now >= lag) sum += p.c[row*8192 + col] * bf(p.b, col*4 + 3 - lag);
+    for (unsigned r = 0; r < p.t; ++r) {
+        unsigned pos = p.x + r;
+        unsigned phase = pos % dil, now = pos / dil;
+        unsigned offset = r*8192 + col;
+        float sum = p.a[offset] * bf(p.b, col*4 + 3);
+        #pragma unroll
+        for (unsigned lag = 1; lag <= 3; lag++) {
+            unsigned row = phase*3 + (now + 3 - lag)%3;
+            if (now >= lag) sum += p.c[row*8192 + col] * bf(p.b, col*4 + 3 - lag);
+        }
+        p.c[(phase*3 + now%3)*8192 + col] = p.a[offset];
+        if (p.e) p.d[offset] += p.e[offset] + silu(sum);
+        else p.d[offset] = silu(sum);
     }
-    p.c[(phase*3 + now%3)*8192 + col] = p.a[col];
-    if (p.e) p.d[col] += p.e[col] + silu(sum);
-    else p.d[col] = silu(sum);
 }
 
 // DeltaNet uses 16 QK heads, with two consecutive value heads sharing each QK head.
 extern "C" __global__ void delta_prepare(Step p) {
+    p.a += blockIdx.y * 8192;
+    p.b += blockIdx.y * 512;
+    p.c += blockIdx.y * 512;
     __shared__ float s[8];
     unsigned head = blockIdx.x, i = threadIdx.x;
     float x = i < 128 ? p.a[128*head+i] : 0.f;
@@ -176,31 +209,44 @@ extern "C" __global__ void delta_prepare(Step p) {
 extern "C" __global__ void delta_update(Step p) {
     unsigned lane = threadIdx.x & 31, row = blockIdx.x*8 + (threadIdx.x >> 5);
     unsigned head = row/128, qk = (head/2)*128;
-    float decay = p.b[head], beta = p.c[head];
-    float sum = 0, prev[4], k[4];
+    float state[4];
     #pragma unroll
-    for (unsigned r = 0; r < 4; ++r) {
-        unsigned t = lane + r*32;
-        prev[r] = p.x ? p.d[row*128+t]*decay : 0.f;
-        k[r] = p.a[qk+2048+t];
-        sum += prev[r]*k[r];
+    for (unsigned r = 0; r < 4; ++r)
+        state[r] = p.x ? p.d[row*128 + lane + r*32] : 0.f;
+    for (unsigned n = 0; n < p.t; ++n) {
+        const float* qkv = p.a + n*8192;
+        float decay = p.b[n*512+head], beta = p.c[n*512+head];
+        float sum = 0, k[4];
+        #pragma unroll
+        for (unsigned r = 0; r < 4; ++r) {
+            unsigned t = lane + r*32;
+            state[r] *= decay;
+            k[r] = qkv[qk+2048+t];
+            sum += state[r]*k[r];
+        }
+        sum = __shfl(wave_sum(sum), 0, 32);
+        float delta = (qkv[4096+row]-sum)*beta;
+        float dot = 0;
+        #pragma unroll
+        for (unsigned r = 0; r < 4; ++r) {
+            unsigned t = lane + r*32;
+            state[r] += delta*k[r];
+            dot += state[r]*qkv[qk+t];
+        }
+        dot = wave_sum(dot);
+        if (!lane) p.e[n*4096 + row] = dot;
     }
-    sum = __shfl(wave_sum(sum), 0, 32);
-    float delta = (p.a[4096+row]-sum)*beta;
-    float dot = 0;
     #pragma unroll
-    for (unsigned r = 0; r < 4; ++r) {
-        unsigned t = lane + r*32;
-        float value = prev[r] + delta*k[r];
-        p.d[row*128+t] = value;
-        dot += value*p.a[qk+t];
-    }
-    dot = wave_sum(dot);
-    if (!lane) p.e[row] = dot;
+    for (unsigned r = 0; r < 4; ++r)
+        p.d[row*128 + lane + r*32] = state[r];
 }
 
 // Query and gate are interleaved by head. Rotate the first quarter of each 256-wide head.
 extern "C" __global__ void attention_prepare(Step p) {
+    p.x += blockIdx.y;
+    p.a += blockIdx.y * 8192;
+    p.b += blockIdx.y * 512;
+    p.c += blockIdx.y * 512;
     unsigned head = blockIdx.x, i = threadIdx.x;
     bool query = head < 16;
     float* src = query ? p.a + 512*head : p.b + 256*(head-16);
@@ -223,21 +269,34 @@ extern "C" __global__ void attention_prepare(Step p) {
     }
 }
 
+// Separate scatter before pooling. The 64-row ring holds a full chunk plus
+// any incomplete group retained from the preceding chunk.
+extern "C" __global__ void index_scatter(Step p) {
+    unsigned i = threadIdx.x;
+    if (i < 128) p.b[((p.x + blockIdx.y) & 63)*128+i] = p.a[blockIdx.y*640+512+i];
+}
+
+extern "C" __global__ void last_row(Step p) {
+    unsigned j = ix();
+    p.a[j] = p.a[p.x*8192+j];
+}
+
 // Four query heads and one compressed key. The key is the mean of four
 // unnormalized vectors, normalized once and rotated at the group's starting position.
 extern "C" __global__ void index_prepare(Step p) {
+    p.x += blockIdx.y;
+    p.a += blockIdx.y * 640;
     unsigned head = blockIdx.x, i = threadIdx.x;
     __shared__ float s[8], data[128];
     float v = i < 128 ? p.a[128*head+i] : 0.f;
     unsigned pos = p.x;
     if (head == 4) {
-        if (i < 128) {
-            if (pos & 3) v += p.d[i];
-            p.d[i] = v;
-        }
         if ((pos & 3) != 3) return;
         pos -= 3;
-        v *= 0.25f;
+        if (i < 128) {
+            const float* ring = p.d + (pos & 63)*128 + i;
+            v = (ring[0] + ring[128] + ring[256] + ring[384]) * 0.25f;
+        }
     }
     float inv = rsqrtf(block_sum(v*v, s) / 128.f + 1e-6f);
     if (i < 128) data[i] = v*inv*(1.f + bf(head == 4 ? p.c : p.b, i));
@@ -254,6 +313,9 @@ extern "C" __global__ void index_prepare(Step p) {
 
 // One wave per candidate. The global positive 1/sqrt(128) factor does not affect rank.
 extern "C" __global__ void index_score(Step p) {
+    p.x = (p.x + blockIdx.y + 1)/4;
+    p.a += blockIdx.y * 640;
+    p.c += blockIdx.y * 4096;
     unsigned group = ix()/32, lane = threadIdx.x & 31;
     if (group >= p.x) return;
     float score = 0.f;
@@ -272,6 +334,10 @@ extern "C" __global__ void index_score(Step p) {
 // significant byte down. Equal scores use the earliest group. Emit selected
 // indices in chronological order, then the incomplete group if present.
 extern "C" __global__ void index_select(Step p) {
+    if (p.t) p.x = (p.x + blockIdx.y + 1)/4;
+    if (p.x <= 512) return;
+    p.a += blockIdx.y * 4096;
+    p.b += blockIdx.y * 513;
     unsigned t = threadIdx.x;
     __shared__ unsigned bins[256], prefix, remaining;
     __shared__ unsigned equal[256], greater[256];
@@ -340,6 +406,15 @@ __device__ inline unsigned source_token(Step p, unsigned pos) {
 }
 
 extern "C" __global__ void attention(Step p) {
+    p.x += blockIdx.y;
+    p.a += blockIdx.y * 8192;
+    p.d += blockIdx.y * 4096;
+    if (p.x >= 2051) {
+        p.e += blockIdx.y * 513;
+        p.x = 2047 + ((p.x + 1) & 3);
+    } else {
+        p.e = nullptr;
+    }
     __shared__ float scores[2051], sums[8];
     unsigned head = blockIdx.x, col = threadIdx.x, lane = col & 31;
     const float* q = p.a + head*512;
@@ -379,6 +454,9 @@ extern "C" __global__ void attention(Step p) {
 
 // Deterministic top eight, lower expert ID breaking equal logits.
 extern "C" __global__ void route(Step p) {
+    p.a += blockIdx.y * 256;
+    p.b += blockIdx.y * 8;
+    p.c += blockIdx.y * 8;
     __shared__ float score[256];
     __shared__ unsigned index[256];
     unsigned id = threadIdx.x;
@@ -413,6 +491,9 @@ extern "C" __global__ void route(Step p) {
 }
 
 extern "C" __global__ void gate_up(Step p) {
+    p.a += blockIdx.y * (p.c ? 512 : 8192);
+    p.b += blockIdx.y * (p.c ? 512 : 4096);
+    if (p.c) p.c += blockIdx.y * 512;
     unsigned i = ix();
     if (p.c) p.c[i] = silu(p.a[i]) * p.b[i];
     else {
@@ -422,6 +503,11 @@ extern "C" __global__ void gate_up(Step p) {
 }
 
 extern "C" __global__ void combine_experts(Step p) {
+    p.a += blockIdx.y * 16384;
+    p.b += blockIdx.y * 8;
+    p.c += blockIdx.y * 2048;
+    p.d += blockIdx.y * 1;
+    p.e += blockIdx.y * 2048;
     unsigned i = ix();
     float sum = p.c[i]*sigmoid(*p.d);
     #pragma unroll

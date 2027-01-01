@@ -8,7 +8,8 @@ internal sealed partial class Qwen4
 {
     private sealed record Factor(DeviceSpan A, DeviceSpan B, int Rank, float Scale);
     private readonly List<Dictionary<string, List<Factor>>> _selections = [];
-    private DeviceSpan _index, _scratch;
+    private readonly DeviceSpan[] _indices = new DeviceSpan[Chunk + 1];
+    private DeviceSpan _scratch;
     private Dictionary<string, List<Factor>>? _adapted;
 
     private void LoadAdapters(AdapterCatalog catalog)
@@ -18,9 +19,13 @@ internal sealed partial class Qwen4
             return;
         }
 
-        _index = _gpu.Allocate(1, DType.I32);
-        _gpu.SelectAdapters(_index, [0], 1);
-        _scratch = Alloc(256);
+        for (int rows = 1; rows <= Chunk; ++rows)
+        {
+            _indices[rows] = _gpu.Allocate((ulong)rows, DType.I32);
+            _gpu.SelectAdapters(_indices[rows], new int[rows], 1);
+        }
+
+        _scratch = Alloc(256 * Chunk);
         var loaded = new Dictionary<string, Dictionary<string, Factor>>(StringComparer.Ordinal);
         DeviceSpan Put(float[] values)
         {
@@ -75,13 +80,13 @@ internal sealed partial class Qwen4
         {
             _gpu.LoraShrink(new LoraShrinkArgs
             {
-                Input = input, LoraA = f.A, Indices = _index, Output = _scratch,
-                Rows = 1, K = matrix.K, Rank = f.Rank, Scale = f.Scale, DType = DType.F32,
+                Input = input, LoraA = f.A, Indices = _indices[_rows], Output = _scratch,
+                Rows = _rows, K = matrix.K, Rank = f.Rank, Scale = f.Scale, DType = DType.F32,
             });
             _gpu.LoraExpand(new LoraExpandArgs
             {
-                Input = _scratch, LoraB = f.B, Indices = _index, Output = output,
-                Rows = 1, N = matrix.N, Rank = f.Rank, DType = DType.F32,
+                Input = _scratch, LoraB = f.B, Indices = _indices[_rows], Output = output,
+                Rows = _rows, N = matrix.N, Rank = f.Rank, DType = DType.F32,
             });
         }
     }
