@@ -9,14 +9,16 @@ using Starlings.Roost.Strix;
 using Starlings.Roost.WorkerHost;
 using Starlings.Tokenizers;
 
-if (args.Length != 3 || !int.TryParse(args[2], CultureInfo.InvariantCulture, out int port) || port is < 1 or > 65535)
+if (args.Length is not (3 or 4) || !int.TryParse(args[2], CultureInfo.InvariantCulture, out int port) || port is < 1 or > 65535)
 {
-    Console.Error.WriteLine("Usage: StrixHalo MODEL_DIRECTORY WORKER_EXECUTABLE PORT");
+    Console.Error.WriteLine("Usage: StrixHalo MODEL_DIRECTORY WORKER_EXECUTABLE PORT [ADAPTER_DIRECTORY]");
     return 2;
 }
 
 string directory = Path.GetFullPath(args[0]);
 string worker = Path.GetFullPath(args[1]);
+string? root = args.Length == 4 ? Path.GetFullPath(args[3]) : null;
+var catalog = new AdapterCatalog(worker + ".dll", root);
 string tokenizer = Path.Combine(directory, Qwen4Assets.Tokenizer);
 if (!Qwen4Assets.Matches(tokenizer, Qwen4Assets.TokenizerHash))
 {
@@ -37,7 +39,8 @@ var profile = new RoostModelProfile
     MaxTokensPerStep = Qwen4Assets.TokensPerStep,
     RecurrentSlots = 1,
     MaxSequencesPerStep = 1,
-    ManifestDigest = Qwen4Assets.Digest(worker + ".dll"),
+    ManifestDigest = catalog.Manifest,
+    ResidentLoraModels = [.. catalog.Models],
     WeightsDigest = ImmutableArray.Create(Convert.FromHexString(Qwen4Assets.ModelHash)),
     StateGroups =
     [
@@ -61,7 +64,7 @@ var options = new RoostChatClientOptions
     Model = profile,
     Worker = new RoostWorkerOptions
     {
-        Command = new WorkerCommand { FileName = worker, Arguments = [directory] },
+        Command = new WorkerCommand { FileName = worker, Arguments = root is null ? [directory] : [directory, root] },
         Sampler = RoostSampler.Cpu,
     },
 };
