@@ -160,6 +160,29 @@ internal static class Ht4Tests
         })
         {
             var matrix = gpu.LoadHt4(file, name);
+            if (matrix.InterleavedBands != (matrix.Experts == 1 && name != "lm_head"))
+            {
+                throw new InvalidDataException($"Unexpected tile order for {name}.");
+            }
+
+            if (matrix.InterleavedBands)
+            {
+                // Invert the device order and compare every tile with its original
+                // bytes. Numerical checks below still use the file's serial decoder.
+                var original = file.Read(name + ".weight");
+                byte[] device = new byte[original.Length];
+                gpu.Download<byte>(matrix.Packed, device);
+                int bands = matrix.N / 128, inputTiles = matrix.K / 16;
+                for (int i = 0; i < device.Length / 1024; ++i)
+                {
+                    int offset = (((i % bands) * inputTiles) + (i / bands)) * 1024;
+                    if (!device.AsSpan(i * 1024, 1024).SequenceEqual(original.AsSpan(offset, 1024)))
+                    {
+                        throw new InvalidDataException($"Changed tile {i} in {name}.");
+                    }
+                }
+            }
+
             if (tiles)
             {
                 if (name != "lm_head")

@@ -4,7 +4,7 @@ using Starlings.Roost.Abi;
 namespace Starlings.Roost.Worker.Rocm;
 
 internal readonly record struct Ht4Matrix(DeviceSpan Packed, DeviceSpan Left, DeviceSpan Right,
-    int K, int N, int Experts, bool GateUp);
+    int K, int N, int Experts, bool GateUp, bool InterleavedBands);
 
 internal sealed unsafe partial class HipSession
 {
@@ -22,7 +22,7 @@ internal sealed unsafe partial class HipSession
         internal nint Input, Packed, Left, Right, Experts, Rotated, Partial, Output;
         internal int K, N, Splits, GateUp, Count, Active;
         internal nint Groups;
-        internal int Rows;
+        internal int Rows, Bands;
     }
 
     private DeviceSpan PutBytes(byte[] bytes)
@@ -53,8 +53,37 @@ internal sealed unsafe partial class HipSession
             throw new InvalidDataException($"Invalid HT4 scale vectors for {name}.");
         }
 
-        return new Ht4Matrix(PutBytes(file.Read(weight)), PutBytes(file.Read(left)), PutBytes(file.Read(right)),
-            k, n, experts, gateUp);
+        // Preserve the contiguous vocabulary prefix used for draft shortlists.
+        bool interleave = experts == 1 && !gateUp && name != "lm_head";
+        byte[] source = file.Read(weight);
+        var packed = interleave ? InterleaveBands(source, n, k) : source;
+        return new Ht4Matrix(PutBytes(packed), PutBytes(file.Read(left)), PutBytes(file.Read(right)),
+            k, n, experts, gateUp, interleave);
+    }
+
+    private static byte[] InterleaveBands(byte[] source, int n, int k)
+    {
+        const int Bytes = 128 * 16 / 2;
+        if (n % 128 != 0 || k % 16 != 0 || checked((long)n * k / 2) != source.Length)
+        {
+            throw new InvalidDataException("Invalid dense HT4 tiling.");
+        }
+
+        // Copy whole tiles, including all circular trellis boundaries, once
+        // during loading. Only the reordered buffer resides on the device.
+        int bands = n / 128, tiles = k / 16;
+        byte[] packed = GC.AllocateUninitializedArray<byte>(source.Length);
+        for (int band = 0; band < bands; ++band)
+        {
+            for (int t = 0; t < tiles; ++t)
+            {
+                int src = ((band * tiles) + t) * Bytes;
+                int dst = ((t * bands) + band) * Bytes;
+                source.AsSpan(src, Bytes).CopyTo(packed.AsSpan(dst, Bytes));
+            }
+        }
+
+        return packed;
     }
 
     // One dense vector or one group of active experts. A gate/up stack shares the input vector.
@@ -108,6 +137,7 @@ internal sealed unsafe partial class HipSession
             Input = input.Address, Packed = matrix.Packed.Address, Left = matrix.Left.Address, Right = matrix.Right.Address,
             Experts = selected.Address, Rotated = rotated.Address, Partial = partial.Address, Output = output.Address,
             K = k, N = n, Splits = splits, GateUp = matrix.GateUp ? 1 : 0, Count = count, Active = active, Groups = groups.Address, Rows = rows,
+            Bands = matrix.InterleavedBands ? n / 128 : 0,
         };
         Enqueue(_htIn, (uint)(k + 1023L) / 1024, (uint)(matrix.GateUp ? 1 : active) * (uint)rows, p);
         if (tiles)
@@ -166,7 +196,7 @@ internal sealed unsafe partial class HipSession
             int first = n;
             if (m.N != 0)
             {
-                if (m.K != 2048 || m.Experts != 1 || m.N < 0 || m.N % 128 != 0)
+                if (!m.InterleavedBands || m.K != 2048 || m.Experts != 1 || m.N < 0 || m.N % 128 != 0)
                 {
                     throw new ArgumentException("Expected a dense HT4 group.");
                 }
