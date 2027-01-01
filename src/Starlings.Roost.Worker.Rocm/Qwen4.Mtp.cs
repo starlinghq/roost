@@ -237,7 +237,7 @@ internal sealed partial class Qwen4
                 // Keep the row already proposed. Only the target chooses output IDs.
                 int bin = Math.Clamp((int)(_confidence * _calibration.Length), 0, _calibration.Length - 1);
                 rate *= _calibration[bin];
-                if (rate < 0.55f)
+                if (rate < 0.75f)
                 {
                     width = i + 1;
                     break;

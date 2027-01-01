@@ -268,11 +268,16 @@ extern "C" __global__ void ht4_dense5(Ht4Params p) { dense_window<5>(p); }
 extern "C" __global__ void ht4_dense6(Ht4Params p) { dense_window<6>(p); }
 
 // Reuse a packed expert tile for matching routes across a four-token window.
-template<bool Gate, unsigned Rows>
+template<bool Gate, unsigned Rows, bool Fixed = false>
 __device__ inline void ht4_group(Ht4Params p, unsigned mask) {
     unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     unsigned expert = unsigned(p.experts[blockIdx.z]);
     if (expert >= p.count) return;
+    if constexpr (Fixed) {
+        p.k = Gate ? 2048 : 512;
+        p.n = Gate ? 1024 : 2048;
+        p.splits = Gate ? 8 : 4;
+    }
     unsigned tiles = p.k / 16, band = blockIdx.x;
     unsigned pitch = Gate ? 16 : 8;
     unsigned within = wave + (Gate && band >= 4 ? 8 : 0);
@@ -287,7 +292,12 @@ __device__ inline void ht4_group(Ht4Params p, unsigned mask) {
         input[r] = (Gate ? ids[r]/8 : ids[r])*p.k + (lane >= 16 ? 8 : 0);
     }
     float lo[Rows] = {}, hi[Rows] = {};
-    for (unsigned t = blockIdx.y; t < tiles; t += p.splits) {
+    // The full verifier geometry gives a compile-time trip count. Keep the
+    // generic tail when a split does not divide the number of tiles.
+    unsigned iters = Fixed ? (Gate ? 16u : 8u) : (tiles + p.splits-1 - blockIdx.y) / p.splits;
+    #pragma unroll 2
+    for (unsigned k = 0; k < iters; ++k) {
+        unsigned t = blockIdx.y + k*p.splits;
         unsigned word = w[t*pitch*32];
         unsigned previous = __shfl(word,(lane+31)&31,32);
         Index stream = (Index(previous)<<32)|word;
@@ -316,6 +326,23 @@ __device__ inline void ht4_group(Ht4Params p, unsigned mask) {
             p.partial[off + band*128 + wave*16 + lane] = dot;
         }
     }
+}
+
+// Specialize the two Qwen4 expert shapes. Preserve the word and FMA order
+// within each partial sum while issuing two independent tile reads together.
+template<bool Gate>
+__device__ inline void verifier_group(Ht4Params p, unsigned mask) {
+    unsigned n = __builtin_popcount(mask);
+    if (n==1) ht4_group<Gate,1,true>(p,mask);
+    else if (n==2) ht4_group<Gate,2,true>(p,mask);
+    else ht4_group<Gate,4,true>(p,mask);
+}
+
+extern "C" __global__ void ht4_verify_group(Ht4Params p) {
+    unsigned mask = p.groups[blockIdx.z];
+    if (!mask) return;
+    if (p.gate_up) verifier_group<true>(p,mask);
+    else verifier_group<false>(p,mask);
 }
 
 extern "C" __global__ void ht4_grouped(Ht4Params p) {

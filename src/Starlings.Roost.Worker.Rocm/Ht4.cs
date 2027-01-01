@@ -11,7 +11,7 @@ internal sealed unsafe partial class HipSession
     private readonly nint _htIn, _htScatter;
     private readonly nint[] _htJoint;
     private readonly nint _htDot;
-    private readonly nint _htGrouped;
+    private readonly nint _htGrouped, _htVerifyGroup;
     private readonly nint _htWmma;
     private readonly nint _htOut;
     private readonly nint _htDense2, _htDense3, _htDense4, _htDense5, _htDense6;
@@ -119,6 +119,11 @@ internal sealed unsafe partial class HipSession
 
             uint bundles = count > 1 ? 256u + ((uint)(rows * active) / 16) : (uint)(rows + 15) / 16;
             Enqueue(_htWmma, (uint)n / 128, (uint)splits, p, bundles);
+        }
+        else if (rows is >= 2 and <= Qwen4.VerifyRows && groups.Address != 0
+            && (matrix.GateUp ? splits == 8 : (k == 512 && n == 2048 && splits == 4)))
+        {
+            Enqueue(_htVerifyGroup, (uint)n / 128, (uint)splits, p, (uint)(active * rows));
         }
         else if (count == 1 && rows is 2 or 3 or 5 or 6)
         {
