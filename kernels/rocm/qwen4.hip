@@ -412,52 +412,74 @@ __device__ inline unsigned source_token(Step p, unsigned pos) {
     return p.e ? unsigned(reinterpret_cast<const int*>(p.e)[pos/4])*4 + (pos&3) : pos;
 }
 
-extern "C" __global__ void attention(Step p) {
-    p.x += blockIdx.y;
-    p.a += blockIdx.y * 8192;
-    p.d += blockIdx.y * 4096;
-    if (p.x >= 2051) {
+// Share a key and value load across consecutive queries in a KV group.
+// Keep per-head dot products and the token order of the scalar reference.
+template<unsigned H>
+__device__ inline void grouped_attention(Step p) {
+    unsigned end = p.x + blockIdx.y;
+    if (end >= 2051) {
         p.e += blockIdx.y * 513;
-        p.x = 2047 + ((p.x + 1) & 3);
+        end = 2047 + ((end + 1) & 3);
     } else {
         p.e = nullptr;
     }
-    __shared__ float scores[2051], sums[8];
-    unsigned head = blockIdx.x, col = threadIdx.x, lane = col & 31;
-    const float* q = p.a + head*512;
-    unsigned base = (head / 8)*256;
-    for (unsigned pos = col/32; pos <= p.x; pos += 8) {
-        float dot = 0;
+    unsigned first = blockIdx.x * H;
+    unsigned base = (first / 8)*256, col = threadIdx.x, lane = col & 31;
+    const float* q = p.a + blockIdx.y*8192 + first*512;
+    float* dest = p.d + blockIdx.y*4096 + first*256;
+    __shared__ float scores[H][2051], sums[8];
+    float den[H], result[H] = {};
+    for (unsigned pos = col/32; pos <= end; pos += 8) {
+        float dots[H] = {};
+        unsigned slot = source_token(p,pos)*512 + base;
         #pragma unroll
-        for (unsigned i = lane; i < 256; i += 32) dot += q[i]*p.b[source_token(p,pos)*512 + base + i];
-        dot = wave_sum(dot);
-        if (!lane) scores[pos] = dot * 0.0625f;
+        for (unsigned i = lane; i < 256; i += 32) {
+            float key = p.b[slot+i];
+            #pragma unroll
+            for (unsigned h=0; h<H; ++h) dots[h] += q[512*h+i]*key;
+        }
+        #pragma unroll
+        for (unsigned h=0; h<H; ++h) {
+            float dot = wave_sum(dots[h]);
+            if (!lane) scores[h][pos] = dot * 0.0625f;
+        }
     }
     __syncthreads();
-    float maximum = -__builtin_inff();
-    for (unsigned pos = col; pos <= p.x; pos += 256) maximum = fmaxf(maximum, scores[pos]);
-    for (int j = 16; j; j >>= 1) maximum = fmaxf(maximum, __shfl_down(maximum,j,32));
-    if (!lane) sums[col/32] = maximum;
-    __syncthreads();
-    if (col < 32) {
-        float z = col < 8 ? sums[col] : -__builtin_inff();
-        for (int j = 16; j; j >>= 1) z = fmaxf(z, __shfl_down(z,j,32));
-        if (!col) sums[0] = z;
+    #pragma unroll
+    for (unsigned h=0; h<H; ++h) {
+        float maximum = -__builtin_inff();
+        for (unsigned pos = col; pos <= end; pos += 256) maximum = fmaxf(maximum, scores[h][pos]);
+        for (int j = 16; j; j >>= 1) maximum = fmaxf(maximum, __shfl_down(maximum,j,32));
+        if (!lane) sums[col/32] = maximum;
+        __syncthreads();
+        if (col < 32) {
+            float z = col < 8 ? sums[col] : -__builtin_inff();
+            for (int j = 16; j; j >>= 1) z = fmaxf(z, __shfl_down(z,j,32));
+            if (!col) sums[0] = z;
+        }
+        __syncthreads();
+        maximum = sums[0];
+        __syncthreads();
+        float denom = 0;
+        for (unsigned pos = col; pos <= end; pos += 256) {
+            float z = expf(scores[h][pos] - maximum);
+            scores[h][pos] = z;
+            denom += z;
+        }
+        den[h] = block_sum(denom, sums);
     }
-    __syncthreads();
-    maximum = sums[0];
-    __syncthreads();
-    float denom = 0;
-    for (unsigned pos = col; pos <= p.x; pos += 256) {
-        float z = expf(scores[pos] - maximum);
-        scores[pos] = z;
-        denom += z;
+    #pragma unroll 4
+    for (unsigned pos = 0; pos <= end; ++pos) {
+        float value = p.c[source_token(p,pos)*512 + base + col];
+        #pragma unroll
+        for (unsigned h=0; h<H; ++h) result[h] += scores[h][pos]*value;
     }
-    denom = block_sum(denom, sums);
-    float result = 0;
-    for (unsigned pos = 0; pos <= p.x; ++pos) result += scores[pos]*p.c[source_token(p,pos)*512 + base + col];
-    p.d[head*256+col] = result/denom*sigmoid(q[256+col]);
+    #pragma unroll
+    for (unsigned h=0; h<H; ++h)
+        dest[256*h+col] = result[h]/den[h]*sigmoid(q[h*512+256+col]);
 }
+extern "C" __global__ void attention2(Step p) { grouped_attention<2>(p); }
+extern "C" __global__ void attention(Step p) { grouped_attention<1>(p); }
 
 // Deterministic top eight, lower expert ID breaking equal logits.
 extern "C" __global__ void route(Step p) {

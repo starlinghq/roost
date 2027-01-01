@@ -8,6 +8,14 @@ internal sealed partial class Qwen4
     private const int ConvRing = 8;
     private const string DraftLayer = "mtp.layers.0.";
     private readonly bool _hasDraft;
+    private readonly int _draftVocab = Environment.GetEnvironmentVariable("ROOST_STRIX_DRAFT_VOCAB") switch
+    {
+        "16384" => 16384,
+        "32768" => 32768,
+        "65536" => 65536,
+        "98304" => 98304,
+        _ => Vocab,
+    };
     private bool _speculate, _drafting, _verifying;
     private int _stateSlot;
     private DeviceSpan _draftResidual, _carry, _tokens, _best, _ids, _winner;
@@ -98,9 +106,9 @@ internal sealed partial class Qwen4
             input, _weights[name + ".weight"], output, _expertIds, x: k, y: n);
     }
 
-    private void TopOne(Span<int> result)
+    private void TopOne(Span<int> result, int vocabulary = Vocab)
     {
-        Run("top_one", 256, _logits, default, _best, _ids, x: Vocab);
+        Run("top_one", 256, _logits, default, _best, _ids, x: vocabulary);
         Run("top_one", 1, _best, _ids, default, _winner, x: 256);
         _gpu.Download<int>(_winner, result);
         foreach (int id in result)
@@ -161,9 +169,12 @@ internal sealed partial class Qwen4
             Run("inject", 32, _residual, _inject, _result);
             Run("mtp_carry", 32, _residual, _carry, x: 0, recurrent: true);
             Mix("mtp.hyper_connection_mixer.", false);
-            Project("lm_head", _mixed, _logits);
+            // The vocabulary projection has contiguous, independent 128-row
+            // bands. A smaller draft shortlist never truncates the verifier.
+            var head = _matrices["lm_head"] with { N = _draftVocab };
+            _gpu.Project(head, _mixed, _logits, _rotated, _partial, 1);
             Span<int> token = stackalloc int[1];
-            TopOne(token);
+            TopOne(token, _draftVocab);
             return token[0];
         }
         finally
@@ -175,13 +186,10 @@ internal sealed partial class Qwen4
         }
     }
 
-    // The target model decides every returned ID, including the first mismatch.
-    // The index and convolution rings are longer than their lookback plus the
-    // speculative suffix. Overwrite rejected entries on the next step. Each
-    // DeltaNet wave saved one matrix per input row, so rewind is a slot change.
-    internal int GreedyStep(int first, Span<int> result)
+    // The draft proposes only. Every returned ID comes from a target row.
+    private int Propose(int first, Span<int> inputs)
     {
-        if (!_speculate || _position == 0 || result.Length is < 1 or > VerifyRows || result.Length > Capacity - _position)
+        if (!_speculate || _position == 0 || inputs.Length is < 1 or > VerifyRows || inputs.Length > Capacity - _position)
         {
             throw new InvalidOperationException("Speculation requires a primed base model and a bounded verification window.");
         }
@@ -189,7 +197,6 @@ internal sealed partial class Qwen4
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)first, (uint)Vocab);
         int start = _position;
         int previous = _last;
-        Span<int> inputs = stackalloc int[result.Length];
         inputs[0] = first;
         for (int i = 1; i < inputs.Length; ++i)
         {
@@ -201,6 +208,14 @@ internal sealed partial class Qwen4
             Draft(inputs, true, start - 1, false);
         }
 
+        return previous;
+    }
+
+    internal int GreedyStep(int first, Span<int> result)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(result.Length, VerifyRows);
+        Span<int> inputs = stackalloc int[result.Length];
+        int previous = Propose(first, inputs);
         ForwardCore(inputs, [], result);
         int count = 1;
         while (count < inputs.Length && inputs[count] == result[count - 1])
@@ -208,11 +223,28 @@ internal sealed partial class Qwen4
             ++count;
         }
 
+        Accept(inputs, count, previous);
+        return count;
+    }
+
+    internal int ProposeSampled(int first, Span<int> inputs, Span<float> logits)
+    {
+        int previous = Propose(first, inputs);
+        ForwardCore(inputs, logits, [], verifyScores: true);
+        return previous;
+    }
+
+    // Convolution and index rings survive an unaccepted suffix. Rewind
+    // DeltaNet by selecting the saved state after the last accepted input.
+    internal void Accept(ReadOnlySpan<int> inputs, int count, int previous)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(count, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(count, inputs.Length);
+        int start = _position - inputs.Length;
         _position = start + count;
         _stateSlot = count - 1;
         _previous = count == 1 ? previous : inputs[count - 2];
         _last = inputs[count - 1];
         Prime(inputs[..count], false, start);
-        return count;
     }
 }
