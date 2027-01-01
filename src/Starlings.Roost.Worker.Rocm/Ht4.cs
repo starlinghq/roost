@@ -13,8 +13,8 @@ internal sealed unsafe partial class HipSession
     private readonly nint _htDot;
     private readonly nint _htGrouped, _htVerifyGroup;
     private readonly nint _htWmma;
-    private readonly nint _htOut;
-    private readonly nint _htDense2, _htDense3, _htDense4, _htDense5, _htDense6;
+    private readonly nint _htOut, _htActivate;
+    private readonly nint _htDense2, _htDense3, _htDense4, _htDense5, _htDense6, _htDense7;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Ht4Params
@@ -63,23 +63,31 @@ internal sealed unsafe partial class HipSession
 
     private static byte[] InterleaveBands(byte[] source, int n, int k)
     {
-        const int Bytes = 128 * 16 / 2;
-        if (n % 128 != 0 || k % 16 != 0 || checked((long)n * k / 2) != source.Length)
+        if (n % 128 != 0 || k % 16 != 0)
         {
             throw new InvalidDataException("Invalid dense HT4 tiling.");
         }
 
-        // Copy whole tiles, including all circular trellis boundaries, once
-        // during loading. Only the reordered buffer resides on the device.
-        int bands = n / 128, tiles = k / 16;
+        return Interleave(source, n / 128, k / 16, 128 * 16 / 2);
+    }
+
+    // Copy whole tiles, including all circular trellis boundaries, once
+    // during loading. Only the reordered buffer resides on the device.
+    internal static byte[] Interleave(byte[] source, int bands, int tiles, int bytes)
+    {
+        if (bands <= 0 || tiles <= 0 || bytes <= 0 || checked((long)bands * tiles * bytes) != source.Length)
+        {
+            throw new InvalidDataException("Invalid matrix tile geometry.");
+        }
+
         byte[] packed = GC.AllocateUninitializedArray<byte>(source.Length);
         for (int band = 0; band < bands; ++band)
         {
             for (int t = 0; t < tiles; ++t)
             {
-                int src = ((band * tiles) + t) * Bytes;
-                int dst = ((t * bands) + band) * Bytes;
-                source.AsSpan(src, Bytes).CopyTo(packed.AsSpan(dst, Bytes));
+                int src = ((band * tiles) + t) * bytes;
+                int dst = ((t * bands) + band) * bytes;
+                source.AsSpan(src, bytes).CopyTo(packed.AsSpan(dst, bytes));
             }
         }
 
@@ -89,7 +97,31 @@ internal sealed unsafe partial class HipSession
     // One dense vector or one group of active experts. A gate/up stack shares the input vector.
     // Other stacks read one input row per selected expert. Scratch is supplied by the caller.
     internal void Project(in Ht4Matrix matrix, DeviceSpan input, DeviceSpan output, DeviceSpan rotated,
-        DeviceSpan partial, int splits, DeviceSpan selected = default, int active = 1, int rows = 1, DeviceSpan groups = default, bool tiles = false)
+        DeviceSpan partial, int splits, DeviceSpan selected = default, int active = 1, int rows = 1, DeviceSpan groups = default, bool tiles = false) =>
+        ProjectCore(matrix, input, output, rotated, partial, splits, selected, active, rows, groups, tiles);
+
+    internal void ProjectExperts(in Ht4Matrix gate, in Ht4Matrix down, DeviceSpan input, DeviceSpan output,
+        DeviceSpan rotated, DeviceSpan partial, DeviceSpan selected, int rows, DeviceSpan groups)
+    {
+        CheckOwner();
+        if (gate is not { GateUp: true, Experts: 256, N: 1024, K: 2048 }
+            || down is not { GateUp: false, Experts: 256, N: 2048, K: 512 }
+            || rows is < 2 or > Qwen4.VerifyRows || groups.Address == 0)
+        {
+            throw new ArgumentException("Expected Qwen4 verification experts.");
+        }
+
+        // Finish the gate/up reduction directly in the rotated basis of
+        // down_proj. Neither intermediate needs a separate allocation.
+        Need(rotated, DType.F32, (ulong)(rows * 8 * 512));
+        Need(down.Left, DType.U8, 256 * 512 * 2);
+        ProjectCore(gate, input, default, rotated, partial, 8, selected, 8, rows, groups, false, down.Left);
+        ProjectCore(down, default, output, rotated, partial, 4, selected, 8, rows, groups, false, consume: true);
+    }
+
+    private void ProjectCore(in Ht4Matrix matrix, DeviceSpan input, DeviceSpan output, DeviceSpan rotated,
+        DeviceSpan partial, int splits, DeviceSpan selected, int active, int rows, DeviceSpan groups, bool tiles,
+        DeviceSpan left = default, bool consume = false)
     {
         CheckOwner();
         int k = matrix.K, n = matrix.N, count = matrix.Experts;
@@ -114,10 +146,17 @@ internal sealed unsafe partial class HipSession
         Need(matrix.Packed, DType.U8, checked((ulong)k / 2 * (uint)n * (uint)count));
         Need(matrix.Left, DType.U8, checked(2UL * (uint)k * (uint)(matrix.GateUp ? 1 : count)));
         Need(matrix.Right, DType.U8, checked(2UL * (uint)n * (uint)count));
-        Need(input, DType.F32, inputElements);
+        if (!consume)
+        {
+            Need(input, DType.F32, inputElements);
+        }
         Need(rotated, DType.F32, inputElements);
         Need(partial, DType.F32, resultElements * (uint)splits);
-        Need(output, DType.F32, resultElements);
+        if (left.Address == 0)
+        {
+            Need(output, DType.F32, resultElements);
+        }
+
         if (rotated.Address == input.Address || rotated.Address == partial.Address || partial.Address == output.Address)
         {
             throw new ArgumentException("Overlapping HT4 scratch and live buffers.");
@@ -139,7 +178,11 @@ internal sealed unsafe partial class HipSession
             K = k, N = n, Splits = splits, GateUp = matrix.GateUp ? 1 : 0, Count = count, Active = active, Groups = groups.Address, Rows = rows,
             Bands = matrix.InterleavedBands ? n / 128 : 0,
         };
-        Enqueue(_htIn, (uint)(k + 1023L) / 1024, (uint)(matrix.GateUp ? 1 : active) * (uint)rows, p);
+        if (!consume)
+        {
+            Enqueue(_htIn, (uint)(k + 1023L) / 1024, (uint)(matrix.GateUp ? 1 : active) * (uint)rows, p);
+        }
+
         if (tiles)
         {
             if (count > 1 && groups.Address == 0)
@@ -155,9 +198,9 @@ internal sealed unsafe partial class HipSession
         {
             Enqueue(_htVerifyGroup, (uint)n / 128, (uint)splits, p, (uint)(active * rows));
         }
-        else if (count == 1 && rows is 2 or 3 or 5 or 6)
+        else if (count == 1 && rows is 2 or 3 or 5 or 6 or 7)
         {
-            Enqueue(rows switch { 2 => _htDense2, 3 => _htDense3, 5 => _htDense5, _ => _htDense6 }, (uint)n / 128, (uint)splits, p);
+            Enqueue(rows switch { 2 => _htDense2, 3 => _htDense3, 5 => _htDense5, 6 => _htDense6, _ => _htDense7 }, (uint)n / 128, (uint)splits, p);
         }
         else if (count == 1 && rows % 4 == 0)
         {
@@ -168,7 +211,15 @@ internal sealed unsafe partial class HipSession
             Enqueue(groups.Address != 0 ? _htGrouped : _htDot, (uint)n / 128, (uint)splits, p, (uint)(active * rows));
         }
 
-        Enqueue(_htOut, (uint)(n + 1023L) / 1024, (uint)(active * rows), p);
+        if (left.Address != 0)
+        {
+            p.Left = left.Address;
+            Enqueue(_htActivate, (uint)(active * rows) / 2, 1, p);
+        }
+        else
+        {
+            Enqueue(_htOut, (uint)(n + 1023L) / 1024, (uint)(active * rows), p);
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -210,7 +261,7 @@ internal sealed unsafe partial class HipSession
             return new Segment { Packed = m.Packed.Address, Right = m.Right.Address, Output = output.Address, First = first, N = m.N };
         }
 
-        if (rows is < 2 or > 6 || a.N == 0 || b.N == 0)
+        if (rows is < 2 or > Qwen4.VerifyRows || a.N == 0 || b.N == 0)
         {
             throw new ArgumentException("Invalid joint verification geometry.");
         }

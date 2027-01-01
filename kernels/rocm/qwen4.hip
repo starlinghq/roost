@@ -106,6 +106,7 @@ extern "C" __global__ void mix_window_up(Step p) {
     else if (p.t == 4) mix_window<4>(p);
     else if (p.t == 5) mix_window<5>(p);
     else if (p.t == 6) mix_window<6>(p);
+    else if (p.t == 7) mix_window<7>(p);
 }
 
 extern "C" __global__ void mix_up(Step p) {
@@ -116,6 +117,7 @@ extern "C" __global__ void mix_up(Step p) {
     if (!(threadIdx.x & 31)) p.c[row] = sum;
 }
 
+// BF16 router weights are interleaved by 32-column wave tiles at load time.
 template<unsigned Rows>
 __device__ inline void linear_window(Step p) {
     unsigned row = ix() >> 5, lane = threadIdx.x & 31;
@@ -123,7 +125,7 @@ __device__ inline void linear_window(Step p) {
     float sum[Rows] = {};
     #pragma unroll 4
     for (unsigned j = lane; j < 2048; j += 32) {
-        float w = bf(p.b, row*2048 + j);
+        float w = bf(p.b, p.y == 256 ? (j/32)*8192 + row*32 + lane : row*2048 + j);
         #pragma unroll
         for (unsigned r=0; r<Rows; ++r) sum[r] = fmaf(p.a[j+r*2048], w, sum[r]);
     }
@@ -140,6 +142,7 @@ extern "C" __global__ void linear_windowed(Step p) {
     else if (p.t == 4) linear_window<4>(p);
     else if (p.t == 5) linear_window<5>(p);
     else if (p.t == 6) linear_window<6>(p);
+    else if (p.t == 7) linear_window<7>(p);
 }
 
 extern "C" __global__ void linear(Step p) {
@@ -150,7 +153,7 @@ extern "C" __global__ void linear(Step p) {
     float sum = 0.f;
     #pragma unroll 8
     for (unsigned j = lane; j < 2048; j += 32) {
-        sum = fmaf(p.a[j], bf(p.b, row*2048 + j), sum);
+        sum = fmaf(p.a[j], bf(p.b, p.y == 256 ? (j/32)*8192 + row*32 + lane : row*2048 + j), sum);
     }
     sum = wave_sum(sum);
     if (!lane) p.c[row] = sum;
@@ -247,7 +250,7 @@ extern "C" __global__ void ple_gate(Step p) {
     for (unsigned j = threadIdx.x; j < 2048; j += 256) p.d[start+j] = gate * p.c[j];
 }
 
-// Temporal convolution. One 8-entry ring (3 history + up to 5 unaccepted inputs) per dilation phase per channel.
+// Temporal convolution. One 16-entry ring (3 history + up to 6 unaccepted inputs) per dilation phase per channel.
 // At position zero the whole history is logically zero, including after a sequence reset.
 extern "C" __global__ void conv(Step p) {
     unsigned col = ix(), dil = p.y;
@@ -258,10 +261,10 @@ extern "C" __global__ void conv(Step p) {
         float sum = p.a[offset] * bf(p.b, col*4 + 3);
         #pragma unroll
         for (unsigned lag = 1; lag <= 3; lag++) {
-            unsigned row = phase*8 + (now + 8 - lag)%8;
+            unsigned row = phase*16 + (now + 16 - lag)%16;
             if (now >= lag) sum += p.c[row*8192 + col] * bf(p.b, col*4 + 3 - lag);
         }
-        p.c[(phase*8 + now%8)*8192 + col] = p.a[offset];
+        p.c[(phase*16 + now%16)*8192 + col] = p.a[offset];
         if (p.e) p.d[offset] += p.e[offset] + silu(sum);
         else p.d[offset] = silu(sum);
     }
@@ -606,6 +609,44 @@ extern "C" __global__ void route(Step p) {
     if (lane < 8) weights[lane] = own / denom;
 }
 
+// For five to seven rows the route list no longer fits a wave32 ballot.
+// Match across both halves, then let every fourth matching lane emit a
+// group of up to four byte-sized, one-based route indices. Zero is padding.
+extern "C" __global__ void window_plan(Step p) {
+    unsigned lane = threadIdx.x & 31;
+    if (threadIdx.x >= 32) return;
+    auto selection = reinterpret_cast<const unsigned*>(p.a);
+    auto plan = reinterpret_cast<unsigned*>(p.b);
+    unsigned a = lane < 8*p.t ? selection[lane] : 256;
+    unsigned b = lane+32 < 8*p.t ? selection[lane+32] : 256;
+    #pragma unroll
+    for (unsigned group = 0; group < 64; group += 32) {
+        unsigned needle = group ? b : a;
+        unsigned lo = unsigned(__ballot(a < 256));
+        unsigned hi = unsigned(__ballot(b < 256));
+        #pragma unroll
+        for (unsigned bit=1; bit<256; bit*=2) {
+            unsigned l = unsigned(__ballot(a & bit));
+            unsigned h = unsigned(__ballot(b & bit));
+            lo &= (needle & bit) ? l : ~l;
+            hi &= (needle & bit) ? h : ~h;
+        }
+        Index mask = (Index(hi)<<32)|lo;
+        unsigned index = lane + group;
+        unsigned earlier = __builtin_popcountll(mask & ((Index(1)<<index)-1));
+        unsigned pack = 0;
+        if (earlier%4 == 0) {
+            mask &= ~Index(0)<<index;
+            #pragma unroll
+            for (unsigned j=0; j<4; j++) {
+                if (mask) pack |= (1+unsigned(__builtin_ctzll(mask))) << (8*j);
+                mask &= mask-1;
+            }
+        }
+        if (index < p.t*8) plan[index] = pack;
+    }
+}
+
 // Group equal expert IDs among 32 routes without reordering the reduction.
 extern "C" __global__ void bundle(Step p) {
     unsigned i = ix(), lane = i & 31;
@@ -618,6 +659,38 @@ extern "C" __global__ void bundle(Step p) {
         mask &= (expert & bit) ? ones : ~ones;
     }
     if (valid) reinterpret_cast<unsigned*>(p.b)[i] = __builtin_ctz(mask)==lane ? mask : 0;
+}
+
+// Combine the gate and up transforms directly into the next rotated input.
+extern "C" __global__ void ht4_activate(Ht4Params p) {
+    unsigned route = blockIdx.x * 2 + threadIdx.x/128;
+    unsigned lane = threadIdx.x&31;
+    unsigned base = ((threadIdx.x/32)&3)*128 + lane;
+    unsigned e = unsigned(p.experts[route]);
+    if (e >= p.count) return;
+    float gate[4] = {}, up[4] = {};
+    #pragma unroll
+    for (unsigned s = 0; s < 8; ++s) {
+        const float* src = p.partial + (route*8+s)*1024 + base;
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            gate[j] += src[32*j];
+            up[j] += src[512+32*j];
+        }
+    }
+    hadamard(gate);
+    hadamard(up);
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned i = base+32*j;
+        float g = gate[j] * 0.08838834764831844f * float(p.right[e*1024+i]);
+        float u = up[j] * 0.08838834764831844f * float(p.right[e*1024+512+i]);
+        gate[j] = silu(g) * u * float(p.left[e*512+i]);
+    }
+    hadamard(gate);
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j)
+        p.rotated[route*512+base+32*j] = gate[j] * 0.08838834764831844f;
 }
 
 extern "C" __global__ void gate_up(Step p) {

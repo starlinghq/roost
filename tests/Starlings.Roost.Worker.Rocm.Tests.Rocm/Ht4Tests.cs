@@ -244,7 +244,7 @@ internal static class Ht4Tests
         if (active == 8)
         {
             groups = gpu.Allocate(tiles ? 8192UL : (ulong)experts.Length, DType.I32);
-            gpu.Enqueue(gpu.Lookup(tiles ? "wmma_plan" : "bundle"), 1, 1, new Qwen4.Step { A = ids.Address, B = groups.Address, T = rows });
+            gpu.Enqueue(gpu.Lookup(tiles ? "wmma_plan" : rows is >= 5 and <= Qwen4.VerifyRows ? "window_plan" : "bundle"), 1, 1, new Qwen4.Step { A = ids.Address, B = groups.Address, T = rows });
         }
 
         var input = gpu.Allocate((ulong)x.Length, DType.F32);

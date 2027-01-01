@@ -195,6 +195,11 @@ internal sealed partial class Qwen4 : IDisposable
             }
 
             byte[] data = file.Read(name);
+            if (format == 0 && shape is [256, 2048])
+            {
+                data = HipSession.Interleave(data, 256, 64, 64);
+            }
+
             var buffer = _gpu.Allocate((ulong)data.Length, DType.U8);
             _gpu.Upload<byte>(buffer, data);
             _weights.Add(name, buffer);
@@ -429,13 +434,23 @@ internal sealed partial class Qwen4 : IDisposable
         Run("route", 1, _expertGates, _expertIds, _expertWeights);
         if (!_drafting && _rows > 1)
         {
-            Run(UseTiles ? "wmma_plan" : "bundle", UseTiles ? 1 : (_rows + 31) / 32,
+            Run(UseTiles ? "wmma_plan" : _rows is >= 5 and <= VerifyRows ? "window_plan" : "bundle", UseTiles ? 1 : (_rows + 31) / 32,
                 _expertIds, _groups, recurrent: true);
         }
 
-        Project(p + "experts.gate_up_proj", _mixed, _gateUp);
-        Run("gate_up", 16, _gateUp, _active);
-        Project(p + "experts.down_proj", _active, _expertOut);
+        if (Window && !_drafting && _adapted is null)
+        {
+            var gate = _matrices[p + "experts.gate_up_proj"];
+            var down = _matrices[p + "experts.down_proj"];
+            _gpu.ProjectExperts(gate, down, _mixed, _expertOut, _rotated, _partial, _expertIds, _rows, _groups);
+        }
+        else
+        {
+            Project(p + "experts.gate_up_proj", _mixed, _gateUp);
+            Run("gate_up", 16, _gateUp, _active);
+            Project(p + "experts.down_proj", _active, _expertOut);
+        }
+
         if (Join)
         {
             _gpu.ProjectTogether(_mixed, _rotated, _partial, _rows,
