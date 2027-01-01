@@ -303,7 +303,7 @@ public readonly partial struct CpuOps
             prob[order[i]] /= sum;
         }
 
-        HeapSort(order, n, prob);
+        OrderProbabilities(order, n, prob, topK, (int*)z);
         int keep = n;
         if (topK > 0 && topK < keep)
         {
@@ -402,7 +402,7 @@ public readonly partial struct CpuOps
             prob[v] = (float)prob[v] / sum;
         }
 
-        HeapSort(order, n, prob);
+        OrderProbabilities(order, n, prob, topK, (int*)z);
         int keep = n;
         if (topK > 0 && topK < keep)
         {
@@ -467,6 +467,80 @@ public readonly partial struct CpuOps
         }
 
         return order[keep - 1];
+    }
+
+    // The total and draw use sorted, sequential sums. Preserve the exact comparison order, including ties.
+    // The row of penalised logits is dead after normalisation and provides at least n int32 scratch slots.
+    private static unsafe void OrderProbabilities(int* idx, int n, double* prob, int topK, int* scratch)
+    {
+        if (n < 2048)
+        {
+            HeapSort(idx, n, prob);
+            return;
+        }
+
+        // All probabilities are non-negative. An infinite logit or NaN temperature can instead produce
+        // NaN probabilities. Keep the original comparator for that case.
+        for (int i = 0; i < n; ++i)
+        {
+            if (!double.IsFinite(prob[idx[i]]) || BitConverter.DoubleToInt64Bits(prob[idx[i]]) < 0)
+            {
+                HeapSort(idx, n, prob);
+                return;
+            }
+        }
+
+        if (topK > 0 && topK <= n / 16)
+        {
+            // The heap root is the worst of the best k entries seen so far.
+            for (int i = (topK / 2) - 1; i >= 0; --i)
+            {
+                SiftDown(idx, i, topK, prob);
+            }
+
+            for (int i = topK; i < n; ++i)
+            {
+                if (After(idx[0], idx[i], prob))
+                {
+                    idx[0] = idx[i];
+                    SiftDown(idx, 0, topK, prob);
+                }
+            }
+
+            HeapSort(idx, topK, prob);
+            return;
+        }
+
+        // Stable descending LSD radix sort. Non-negative finite doubles have unsigned bit order.
+        // Allowed() supplies ascending token IDs, so stable passes preserve the lower-ID tie break.
+        Span<int> offsets = stackalloc int[256];
+        for (int shift = 0; shift < 64; shift += 8)
+        {
+            offsets.Clear();
+            for (int i = 0; i < n; ++i)
+            {
+                offsets[(int)((BitConverter.DoubleToUInt64Bits(prob[idx[i]]) >> shift) & 255)]++;
+            }
+
+            int start = 0;
+            for (int d = 255; d >= 0; --d)
+            {
+                int count = offsets[d];
+                offsets[d] = start;
+                start += count;
+            }
+
+            for (int i = 0; i < n; ++i)
+            {
+                int id = idx[i];
+                int digit = (int)((BitConverter.DoubleToUInt64Bits(prob[id]) >> shift) & 255);
+                scratch[offsets[digit]++] = id;
+            }
+
+            int* swap = idx;
+            idx = scratch;
+            scratch = swap;
+        }
     }
 
     // In-place heapsort of idx[0..n) by probability descending, ties by lower index. No allocation, deterministic.
