@@ -19,3 +19,7 @@ and `THIRD-PARTY-NOTICES.md`. Digests of the built libraries are in the manifest
 cuBLASLt is not a source Roost adopts: the kernel library links `libcublasLt.so.13` of the installed CUDA toolkit (13.8.0.4 with CUDA 13.4.92 on the development host; its digest and the Gemm algorithms pinned for it are in `kernels/manifest.toml`, `external_libraries` and `gemm_algos`). Its licence is the CUDA toolkit EULA; whether the library may be redistributed is decision 5's licence review.
 
 The llguidance pin is the one in `native/roost-grammar/Cargo.toml` and `Cargo.lock` (decision 22), the revision spike S10 measured (`docs/m0/roost-s10-llguidance-abi.md`). The built `roost_grammar` library is a release asset; nothing built is committed.
+
+## File format references
+
+The gfx1151 worker's independent C# and HIP implementations of the HGN1 v2 file layout, 4-bit pk16 tile mapping and normalized transforms use the format descriptions in [1bit-MONSTER/engine, tools/hgn_to_gguf.py](https://github.com/1bit-MONSTER/engine/blob/a2330baa44f451d309ca0e8f1ffcfaf2efb3258b/tools/hgn_to_gguf.py) at `a2330baa44f451d309ca0e8f1ffcfaf2efb3258b` (Apache-2.0) and measurements of a local checkpoint. No converter source, binary or model asset is bundled or fetched by the build.

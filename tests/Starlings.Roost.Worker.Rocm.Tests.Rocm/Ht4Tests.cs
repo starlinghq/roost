@@ -1,0 +1,186 @@
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Starlings.Roost.Abi;
+
+namespace Starlings.Roost.Worker.Rocm.Tests;
+
+internal static class Ht4Tests
+{
+    // Full pk16 table digest from the documented converter's interoperability test.
+    private static float[] Codebook()
+    {
+        var table = new float[65536];
+        double mul = (double)BitConverter.UInt16BitsToHalf(0x1eee);
+        double add = (double)BitConverter.UInt16BitsToHalf(0xc931);
+        for (int i = 0; i < table.Length; i++)
+        {
+            int a = (i * 0x8d27) & 65535;
+            int b = (i * 0xb27b) & 65535;
+            int sum = 1024 + (a & 255) + (a >> 8) + (b & 255) + (b >> 8);
+            table[i] = (float)(Half)((sum * mul) + add);
+        }
+
+        string digest = Convert.ToHexStringLower(SHA256.HashData(MemoryMarshal.AsBytes(table.AsSpan())));
+        if (digest != "ade0660331911cce1d09f12e9d687a91092e28755a67308db6535ef8ebdb1b9c")
+        {
+            throw new InvalidDataException("pk16 table mismatch.");
+        }
+
+        return table;
+    }
+
+    private static double[] Transform(double[] input)
+    {
+        var output = new double[input.Length];
+        for (int row = 0; row < input.Length; row++)
+        {
+            double dot = 0;
+            for (int j = 0; j < 128; j++)
+            {
+                double x = input[(row & ~127) + j];
+                dot += (BitOperations.PopCount((uint)(row & j)) & 1) == 0 ? x : -x;
+            }
+
+            output[row] = dot / Math.Sqrt(128);
+        }
+
+        return output;
+    }
+
+    private static double[] Reference(HgnFile file, string name, float[] codebook, int expert,
+        ReadOnlySpan<float> input, int band, int n, int k)
+    {
+        bool gate = name.EndsWith(".experts.gate_up_proj", StringComparison.Ordinal);
+        string left = gate ? name[..^".gate_up_proj".Length] + ".su" : name + ".suh";
+        var su = MemoryMarshal.Cast<byte, Half>(file.Read(left));
+        var sv = MemoryMarshal.Cast<byte, Half>(file.Read(name + ".svh"));
+        var x = new double[k];
+        for (int j = 0; j < k; ++j)
+        {
+            x[j] = input[j] * (double)su[(gate ? 0 : expert * k) + j];
+        }
+
+        var rotated = Transform(x);
+        var acc = new double[128];
+        long begin = (long)expert * n * k / 2;
+        int stride = gate ? 2 : 1;
+        int bytes = k * 64 * stride;
+        var payload = new byte[bytes];
+        file.ReadSlice(name + ".weight", begin + ((long)(gate ? band % 4 : band) * bytes), payload);
+        var words = MemoryMarshal.Cast<byte, uint>(payload);
+        // Replay the circular stream one nibble at a time. This uses a scalar state machine
+        // and explicit dense Hadamard matrices, independent of GPU shift and reduction order.
+        for (int col = 0; col < k / 16; col++)
+        {
+            for (int row = 0; row < 8; row++)
+            {
+                int tile = (col * 8 * stride) + row + (gate && band >= 4 ? 8 : 0);
+                var stream = words.Slice(tile * 32, 32);
+                int state = (int)(stream[^1] & 4095);
+                for (int v = 0; v < 256; v++)
+                {
+                    int nibble = (int)((stream[v / 8] >> (28 - (4 * (v % 8)))) & 15);
+                    state = ((state << 4) + nibble) & 65535;
+                    int r = (16 * row) + ((v / 8) % 16);
+                    int c = (col * 16) + ((v / 128) * 8) + (v % 8);
+                    acc[r] += codebook[state] * rotated[c];
+                }
+            }
+        }
+
+        var result = Transform(acc);
+        for (int r = 0; r < 128; ++r)
+        {
+            result[r] *= (double)sv[(expert * n) + (band * 128) + r];
+        }
+
+        return result;
+    }
+
+    internal static void Run(HipSession gpu, string checkpoint)
+    {
+        using var file = new HgnFile(checkpoint);
+        var table = Codebook();
+        Console.WriteLine($"gfx1151 GPU: {gpu.DeviceName}, {file.Count} tensors, pk16 table digest verified");
+        foreach (string name in new[]
+        {
+            "layers.0.linear_attn.in_proj_qkv", "layers.0.linear_attn.out_proj",
+            "layers.3.self_attn.indexer.index_qk_proj", "layers.0.mlp.shared_expert.gate_proj",
+            "layers.0.mlp.experts.gate_up_proj", "layers.0.mlp.experts.down_proj", "lm_head",
+        })
+        {
+            RunMatrix(gpu, file, table, name);
+        }
+    }
+
+    private static void RunMatrix(HipSession gpu, HgnFile file, float[] table, string name)
+    {
+        var matrix = gpu.LoadHt4(file, name);
+        int k = matrix.K, n = matrix.N;
+        int[] experts = matrix.Experts > 1 ? [255, 0, 79, 1] : [0];
+        int active = experts.Length;
+        var rng = new Random(11);
+        var x = new float[k * (matrix.GateUp ? 1 : active)];
+        for (int i = 0; i < x.Length; ++i)
+        {
+            x[i] = (rng.NextSingle() * 2) - 1;
+        }
+
+        DeviceSpan ids = default;
+        if (active > 1)
+        {
+            ids = gpu.Allocate((ulong)active, DType.I32);
+            gpu.Upload<int>(ids, experts);
+        }
+
+        var input = gpu.Allocate((ulong)x.Length, DType.F32);
+        var rotated = gpu.Allocate((ulong)x.Length, DType.F32);
+        var output = gpu.Allocate((ulong)(n * active), DType.F32);
+        var scratch = gpu.Allocate((ulong)(n * active * 8), DType.F32);
+        gpu.Upload<float>(input, x);
+        var samples = new List<(int Start, double[] Values)>();
+        for (int i = 0; i < active; i++)
+        {
+            int bands = n / 128;
+            foreach (int band in new[] { 0, 1, (bands / 2) - 1, bands / 2, bands - 1 }.Distinct())
+            {
+                var values = Reference(file, name, table, experts[i], x.AsSpan(matrix.GateUp ? 0 : i * k, k), band, n, k);
+                samples.Add(((i * n) + (128 * band), values));
+            }
+        }
+
+        var y = new float[n * active];
+        foreach (int splits in new[] { 1, 3, 8 })
+        {
+            Array.Fill(y, float.NaN);
+            gpu.Upload<float>(output, y);
+            gpu.Project(matrix, input, output, rotated, scratch, splits, ids, active);
+            gpu.Download<float>(output, y);
+            if (!Array.TrueForAll(y, float.IsFinite))
+            {
+                throw new InvalidDataException($"{name} non-finite output");
+            }
+
+            double sum = 0, diff = 0, max = 0;
+            foreach (var (start, values) in samples)
+            {
+                for (int j = 0; j < values.Length; j++)
+                {
+                    double error = values[j] - y[start + j];
+                    sum += values[j] * values[j];
+                    diff += error * error;
+                    max = Math.Max(max, Math.Abs(error));
+                }
+            }
+
+            int count = samples.Count * 128;
+            double relative = Math.Sqrt(diff / sum), peak = max / Math.Sqrt(sum / count);
+            Console.WriteLine($"{name} splits={splits} compared={count} relativeL2={relative:E4} maxOverRms={peak:E4}");
+            if (!(relative < 3e-6 && peak < 2e-5))
+            {
+                throw new InvalidDataException($"{name} exceeded local HT4 experiment limits");
+            }
+        }
+    }
+}
