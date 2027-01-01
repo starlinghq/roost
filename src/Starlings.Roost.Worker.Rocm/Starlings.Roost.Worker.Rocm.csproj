@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Experimental Roost worker operations on AMD gfx1151. Linux only.</Description>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Starlings.Roost.Ops/Starlings.Roost.Ops.csproj" />
+    <EmbeddedResource Include="../../kernels/rocm/strix.hip" LogicalName="strix.hip" />
+    <InternalsVisibleTo Include="Starlings.Roost.Worker.Rocm.Tests.Rocm" />
+  </ItemGroup>
+</Project>
