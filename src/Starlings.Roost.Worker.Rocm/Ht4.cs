@@ -14,7 +14,7 @@ internal sealed unsafe partial class HipSession
     private readonly nint _htDot;
     private readonly nint _htGrouped, _htVerifyGroup;
     private readonly nint _htWmma;
-    private readonly nint _htOut, _htActivate, _htShared;
+    private readonly nint _htOut, _htActivate, _htShared, _htCombine;
     private readonly nint _routeScale, _bundle, _windowPlan;
     private readonly nint _htDense2, _htDense3, _htDense4, _htDense5, _htDense6, _htDense7;
 
@@ -105,7 +105,7 @@ internal sealed unsafe partial class HipSession
     internal void VerifyExperts(int rows, in Ht4Matrix gate, in Ht4Matrix down, in Ht4Matrix sharedGate,
         in Ht4Matrix sharedUp, in Ht4Matrix sharedDown, DeviceSpan sharedScale, DeviceSpan input, DeviceSpan logits,
         DeviceSpan selected, DeviceSpan weights, DeviceSpan scale, DeviceSpan groups, DeviceSpan rotated,
-        DeviceSpan shared, DeviceSpan partial, DeviceSpan output, DeviceSpan sharedOutput)
+        DeviceSpan shared, DeviceSpan partial, DeviceSpan output, DeviceSpan result)
     {
         CheckOwner();
         if (gate is not { GateUp: true, Experts: 256, N: 1024, K: 2048 }
@@ -168,7 +168,12 @@ internal sealed unsafe partial class HipSession
         };
         Enqueue(_htJoint[rows - 2], 8, 8, packet);
         Enqueue(_htShared, (uint)(rows + 1) / 2, 1, packet);
-        ProjectCore(sharedDown, default, sharedOutput, shared, partial, 4, default, 1, rows, default, false, consume: true);
+        var combine = new Qwen4.Step
+        {
+            A = output.Address, B = weights.Address, C = partial.Address, D = scale.Address,
+            E = result.Address, F = sharedDown.Right.Address,
+        };
+        ProjectCore(sharedDown, default, result, shared, partial, 4, default, 1, rows, default, false, consume: true, combine: combine);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -212,7 +217,7 @@ internal sealed unsafe partial class HipSession
 
     private void ProjectCore(in Ht4Matrix matrix, DeviceSpan input, DeviceSpan output, DeviceSpan rotated,
         DeviceSpan partial, int splits, DeviceSpan selected, int active, int rows, DeviceSpan groups, bool tiles,
-        DeviceSpan left = default, bool consume = false)
+        DeviceSpan left = default, bool consume = false, Qwen4.Step combine = default)
     {
         CheckOwner();
         int k = matrix.K, n = matrix.N, count = matrix.Experts;
@@ -306,6 +311,10 @@ internal sealed unsafe partial class HipSession
         {
             p.Left = left.Address;
             Enqueue(_htActivate, (uint)(active * rows) / 2, 1, p);
+        }
+        else if (combine.A != 0)
+        {
+            Enqueue(_htCombine, 2, (uint)rows, combine);
         }
         else
         {

@@ -195,9 +195,9 @@ internal sealed partial class Qwen4 : IDisposable
             }
 
             byte[] data = file.Read(name);
-            if (format == 0 && shape is [256, 2048])
+            if (format == 0 && shape is [256 or 2048 or 8192, 2048])
             {
-                data = HipSession.Interleave(data, 256, 64, 64);
+                data = HipSession.Interleave(data, shape[0], 64, 64);
             }
 
             var buffer = _gpu.Allocate((ulong)data.Length, DType.U8);
@@ -309,7 +309,13 @@ internal sealed partial class Qwen4 : IDisposable
             _functions.Add(name, function);
         }
 
-        _gpu.Enqueue(function, (uint)blocks, recurrent ? 1u : (uint)(name is "wmma_up" or "wmma_down" ? (_rows + 15) / 16 : _rows), new Step
+        int groups = recurrent ? 1 : name switch
+        {
+            "wmma_up" or "wmma_down" => (_rows + 15) / 16,
+            "mix_window_down" => (_rows + 3) / 4,
+            _ => _rows,
+        };
+        _gpu.Enqueue(function, (uint)blocks, (uint)groups, new Step
         {
             A = a.Address, B = b.Address, C = c.Address, D = d.Address, E = e.Address, F = f.Address,
             G = g.Address, X = x, Y = y, Z = z, T = _rows,
@@ -347,7 +353,9 @@ internal sealed partial class Qwen4 : IDisposable
             Run("grouped_norm", 4, _residual, _weights[p + "hc_norm.weight"], _normalized, x: 2048);
         }
 
-        Run(UseTiles ? "wmma_down" : "mix_down", UseTiles ? (inject ? 3 : 2) : (inject ? 33 : 32), _normalized, _weights[p + "input_mix_weight_down.weight"], _low,
+        string down = Window && _rows >= 5 ? "mix_window_down" : UseTiles ? "wmma_down" : "mix_down";
+        Run(down, UseTiles ? (inject ? 3 : 2) : (inject ? 33 : 32),
+            _normalized, _weights[p + "input_mix_weight_down.weight"], _low,
             inject ? _weights[p + "block_inject_weight.weight"] : default, _inject);
         bool window = _rows == 4 || Window;
         Run(window ? "mix_window_up" : UseTiles ? "wmma_up" : "mix_up", UseTiles ? 64 : 1024,
@@ -459,7 +467,7 @@ internal sealed partial class Qwen4 : IDisposable
                 _matrices[p + "shared_expert.gate_proj"], _matrices[p + "shared_expert.up_proj"],
                 _matrices[p + "shared_expert.down_proj"], _weights[p + "shared_expert_gate.weight"],
                 _mixed, _expertGates, _expertIds, _expertWeights, _sharedWeight, _groups,
-                _rotated, _gateUp, _partial, _expertOut, _sharedOut);
+                _rotated, _gateUp, _partial, _expertOut, _result);
         }
         else
         {
@@ -478,9 +486,8 @@ internal sealed partial class Qwen4 : IDisposable
             Run("gate_up", 2, _sharedGate, _sharedUp, _shared);
             Project(p + "shared_expert.down_proj", _shared, _sharedOut);
             Run("small", 1, _mixed, _weights[p + "shared_expert_gate.weight"], _sharedWeight);
+            Run("combine_experts", 8, _expertOut, _expertWeights, _sharedOut, _sharedWeight, _result);
         }
-
-        Run("combine_experts", 8, _expertOut, _expertWeights, _sharedOut, _sharedWeight, _result);
     }
 
     internal void Reset(int slot = -1, bool speculate = false)

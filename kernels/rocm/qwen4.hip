@@ -60,6 +60,40 @@ __device__ inline float affine(const float* x, const float* packed, unsigned row
     return wave_sum(sum);
 }
 
+// Five to seven verification rows share the Q8 loads in two groups.
+// Map the short tail to the first live input and suppress its stores.
+extern "C" __global__ void mix_window_down(Step p) {
+    constexpr unsigned Count = 4;
+    unsigned lane = threadIdx.x & 31, row = ix() >> 5;
+    bool extra = row >= 256;
+    if (extra && (!p.d || row >= 260)) return;
+    unsigned first = Count*blockIdx.y;
+    const unsigned char* w = reinterpret_cast<const unsigned char*>(extra ? p.d : p.b)
+        + (extra ? row-256 : row)*8704;
+    const _Float16* dm = reinterpret_cast<const _Float16*>(w + 8192);
+    float sum[Count] = {};
+    #pragma unroll 4
+    for (unsigned start=0; start<8192; start+=64) {
+        unsigned j = start + 2*lane;
+        float m = dm[start/32 + 1], d = dm[start/32];
+        float a = fmaf(float(w[j]), d, m), b = fmaf(float(w[j+1]), d, m);
+        #pragma unroll
+        for (unsigned t=0; t<Count; ++t) {
+            unsigned off = ((first+t < p.t) ? first+t : first)*8192 + j;
+            sum[t] = fmaf(p.a[off], a, sum[t]);
+            sum[t] = fmaf(p.a[off+1], b, sum[t]);
+        }
+    }
+    #pragma unroll
+    for (unsigned t=0; t<Count; ++t) {
+        float v = wave_sum(sum[t]);
+        if (!lane && first+t < p.t) {
+            if (extra) p.e[(first+t)*4 + row-256] = v * 0.25f;
+            else p.c[(first+t)*256+row] = silu(v*0.25f);
+        }
+    }
+}
+
 extern "C" __global__ void mix_down(Step p) {
     p.a += blockIdx.y * 8192;
     p.c += blockIdx.y * 256;
@@ -117,7 +151,7 @@ extern "C" __global__ void mix_up(Step p) {
     if (!(threadIdx.x & 31)) p.c[row] = sum;
 }
 
-// BF16 router weights are interleaved by 32-column wave tiles at load time.
+// BF16 linear weights are interleaved by 32-column wave tiles at load time.
 template<unsigned Rows>
 __device__ inline void linear_window(Step p) {
     unsigned row = ix() >> 5, lane = threadIdx.x & 31;
@@ -125,7 +159,7 @@ __device__ inline void linear_window(Step p) {
     float sum[Rows] = {};
     #pragma unroll 4
     for (unsigned j = lane; j < 2048; j += 32) {
-        float w = bf(p.b, p.y == 256 ? (j/32)*8192 + row*32 + lane : row*2048 + j);
+        float w = bf(p.b, (j/32)*(p.y*32) + row*32 + lane);
         #pragma unroll
         for (unsigned r=0; r<Rows; ++r) sum[r] = fmaf(p.a[j+r*2048], w, sum[r]);
     }
@@ -153,7 +187,7 @@ extern "C" __global__ void linear(Step p) {
     float sum = 0.f;
     #pragma unroll 8
     for (unsigned j = lane; j < 2048; j += 32) {
-        sum = fmaf(p.a[j], bf(p.b, p.y == 256 ? (j/32)*8192 + row*32 + lane : row*2048 + j), sum);
+        sum = fmaf(p.a[j], bf(p.b, (j/32)*(p.y*32) + row*32 + lane), sum);
     }
     sum = wave_sum(sum);
     if (!lane) p.c[row] = sum;
@@ -885,4 +919,29 @@ extern "C" __global__ void combine_experts(Step p) {
     #pragma unroll
     for (unsigned j = 0; j < 8; ++j) sum += p.a[j*2048 + i]*p.b[j];
     p.e[i] = sum;
+}
+
+// Finish the shared down projection in registers. Preserve the routed
+// accumulation order and the scale rounding of the standalone projection.
+extern "C" __global__ void ht4_combine(Step p) {
+    unsigned i = (blockIdx.x * 8 + threadIdx.x / 32) * 128 + (threadIdx.x & 31);
+    unsigned row = blockIdx.y;
+    float a[4] = {};
+    #pragma unroll
+    for (unsigned s = 0; s < 4; ++s) {
+        const float* tmp = p.c + (row*4 + s)*2048 + i;
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) a[j] += tmp[32*j];
+    }
+    hadamard(a);
+    float gate = sigmoid(p.d[row]);
+    const _Float16* right = reinterpret_cast<const _Float16*>(p.f);
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned col = i + 32*j;
+        float sum = a[j] * 0.08838834764831844f * float(right[col]) * gate;
+        #pragma unroll
+        for (unsigned e = 0; e < 8; ++e) sum += p.a[(row*8+e)*2048+col]*p.b[row*8+e];
+        p.e[row*2048+col] = sum;
+    }
 }
