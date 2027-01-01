@@ -33,6 +33,12 @@ internal static class Program
         }
 
         using var gpu = new HipSession();
+        if (args is ["--index"])
+        {
+            IndexTests.Run(gpu);
+            return;
+        }
+
         if (args is ["--ht4", var checkpoint])
         {
             Ht4Tests.Run(gpu, checkpoint);

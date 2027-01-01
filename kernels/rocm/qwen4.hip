@@ -223,16 +223,131 @@ extern "C" __global__ void attention_prepare(Step p) {
     }
 }
 
-// Dense reference for short sequences below the sparse selection budget.
+// Four query heads and one compressed key. The key is the mean of four
+// unnormalized vectors, normalized once and rotated at the group's starting position.
+extern "C" __global__ void index_prepare(Step p) {
+    unsigned head = blockIdx.x, i = threadIdx.x;
+    __shared__ float s[8], data[128];
+    float v = i < 128 ? p.a[128*head+i] : 0.f;
+    unsigned pos = p.x;
+    if (head == 4) {
+        if (i < 128) {
+            if (pos & 3) v += p.d[i];
+            p.d[i] = v;
+        }
+        if ((pos & 3) != 3) return;
+        pos -= 3;
+        v *= 0.25f;
+    }
+    float inv = rsqrtf(block_sum(v*v, s) / 128.f + 1e-6f);
+    if (i < 128) data[i] = v*inv*(1.f + bf(head == 4 ? p.c : p.b, i));
+    __syncthreads();
+    if (i >= 128) return;
+    float q = data[i];
+    if (i < 64) {
+        float angle = float(pos)*powf(1e7f, -float(i & 31)/32.f);
+        q = cosf(angle)*q + (i < 32 ? -1.f : 1.f)*sinf(angle)*data[i ^ 32];
+    }
+    if (head < 4) p.a[128*head+i] = q;
+    else p.e[128*(pos/4)+i] = q;
+}
+
+// One wave per candidate. The global positive 1/sqrt(128) factor does not affect rank.
+extern "C" __global__ void index_score(Step p) {
+    unsigned group = ix()/32, lane = threadIdx.x & 31;
+    if (group >= p.x) return;
+    float score = 0.f;
+    #pragma unroll
+    for (unsigned h = 0; h < 4; ++h) {
+        float dot = 0.f;
+        #pragma unroll
+        for (unsigned j = lane; j < 128; j += 32)
+            dot = fmaf(p.a[h*128+j], p.b[group*128+j], dot);
+        score += fmaxf(wave_sum(dot), 0.f);
+    }
+    if (!lane) p.c[group] = score;
+}
+
+// Exact top 512 for nonnegative scores. Find the threshold from the most
+// significant byte down. Equal scores use the earliest group. Emit selected
+// indices in chronological order, then the incomplete group if present.
+extern "C" __global__ void index_select(Step p) {
+    unsigned t = threadIdx.x;
+    __shared__ unsigned bins[256], prefix, remaining;
+    __shared__ unsigned equal[256], greater[256];
+    if (!t) {
+        prefix = 0;
+        remaining = 512;
+    }
+    __syncthreads();
+    unsigned keys[16];
+    unsigned span = (p.x + 255)/256;
+    for (unsigned j=0; j<span; ++j) {
+        unsigned idx = t*span+j;
+        keys[j] = idx < p.x ? __float_as_uint(p.a[idx]) : 0;
+    }
+    unsigned mask = 0;
+    for (int bit=24; bit>=0; bit-=8) {
+        bins[t] = 0;
+        __syncthreads();
+        for (unsigned j=0; j<span; ++j) {
+            unsigned key = keys[j];
+            if (t*span+j < p.x && (key & mask) == prefix)
+                atomicAdd(&bins[(key>>bit)&255], 1u);
+        }
+        __syncthreads();
+        if (!t) {
+            for (int bin=255; bin>=0; --bin) {
+                unsigned n = bins[bin];
+                if (remaining <= n) {
+                    prefix |= unsigned(bin)<<bit;
+                    break;
+                }
+                remaining -= n;
+            }
+        }
+        mask |= 255u<<bit;
+        __syncthreads();
+    }
+    unsigned e=0, g=0;
+    for (unsigned j=0; j<span && t*span+j < p.x; ++j) {
+        e += keys[j] == prefix;
+        g += keys[j] > prefix;
+    }
+    equal[t]=e;
+    greater[t]=g;
+    __syncthreads();
+    for (unsigned step=1; step<256; step*=2) {
+        unsigned a = t>=step ? equal[t-step] : 0;
+        unsigned b = t>=step ? greater[t-step] : 0;
+        __syncthreads();
+        equal[t]+=a;
+        greater[t]+=b;
+        __syncthreads();
+    }
+    unsigned before=equal[t]-e;
+    unsigned out=greater[t]-g + (before < remaining ? before : remaining);
+    auto dest = reinterpret_cast<int*>(p.b);
+    for (unsigned j=0; j<span && t*span+j < p.x; ++j) {
+        if (keys[j] > prefix || (keys[j] == prefix && before++ < remaining))
+            dest[out++] = int(t*span+j);
+    }
+    if (!t) dest[512] = int(p.x);
+}
+
+__device__ inline unsigned source_token(Step p, unsigned pos) {
+    return p.e ? unsigned(reinterpret_cast<const int*>(p.e)[pos/4])*4 + (pos&3) : pos;
+}
+
 extern "C" __global__ void attention(Step p) {
-    __shared__ float scores[2048], sums[8];
+    __shared__ float scores[2051], sums[8];
     unsigned head = blockIdx.x, col = threadIdx.x, lane = col & 31;
     const float* q = p.a + head*512;
     unsigned base = (head / 8)*256;
     for (unsigned pos = col/32; pos <= p.x; pos += 8) {
         float dot = 0;
         #pragma unroll
-        for (unsigned i = lane; i < 256; i += 32) dot += q[i]*p.b[pos*512 + base + i];
+        for (unsigned i = lane; i < 256; i += 32) dot += q[i]*p.b[source_token(p,pos)*512 + base + i];
         dot = wave_sum(dot);
         if (!lane) scores[pos] = dot * 0.0625f;
     }
@@ -258,7 +373,7 @@ extern "C" __global__ void attention(Step p) {
     }
     denom = block_sum(denom, sums);
     float result = 0;
-    for (unsigned pos = 0; pos <= p.x; ++pos) result += scores[pos]*p.c[pos*512 + base + col];
+    for (unsigned pos = 0; pos <= p.x; ++pos) result += scores[pos]*p.c[source_token(p,pos)*512 + base + col];
     p.d[head*256+col] = result/denom*sigmoid(q[256+col]);
 }
 
