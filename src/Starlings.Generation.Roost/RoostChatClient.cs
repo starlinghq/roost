@@ -334,6 +334,10 @@ public sealed class RoostChatClient : IChatClient, IAsyncDisposable
         string responseId = "roost-" + id.Value.ToString(CultureInfo.InvariantCulture);
         var created = DateTimeOffset.UtcNow;
         var detokenizer = new RoostIncrementalDetokenizer(model.Tokenizer, skipSpecialTokens: true);
+        // Some tokenizers mark the reasoning delimiters as special. Preserve only these two
+        // IDs for a thinking request, keeping all other control tokens out of decoded text.
+        int? openThink = parser?.ParsesThinking == true ? model.Tokenizer.TokenToId("<think>") : null;
+        int? closeThink = parser?.ParsesThinking == true ? model.Tokenizer.TokenToId("</think>") : null;
         var telemetry = Telemetry.Start(responseId, started, ids.Length);
         var channel = _backend.Submit(request);
         var calls = new StrongBox<int>(0); // tool calls returned so far, for their ids
@@ -363,7 +367,11 @@ public sealed class RoostChatClient : IChatClient, IAsyncDisposable
                                     pending!.Add(ToLogprob(ev.Logprobs.Span.Slice(i * perToken, perToken), sampling.TopLogprobs));
                                 }
 
-                                var match = matcher.Push(detokenizer.Push(tokens.Span[i]));
+                                int token = tokens.Span[i];
+                                string textDelta = token == closeThink ? detokenizer.Flush() + "</think>"
+                                    : token == openThink ? detokenizer.Flush() + "<think>"
+                                    : detokenizer.Push(token);
+                                var match = matcher.Push(textDelta);
                                 if (match.Emit.Length > 0 && Shape(match.Emit, parser, calls, responseId, created, pending) is { } update)
                                 {
                                     yield return update;
