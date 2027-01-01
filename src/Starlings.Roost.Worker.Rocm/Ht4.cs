@@ -13,7 +13,8 @@ internal sealed unsafe partial class HipSession
     private readonly nint _htDot;
     private readonly nint _htGrouped, _htVerifyGroup;
     private readonly nint _htWmma;
-    private readonly nint _htOut, _htActivate;
+    private readonly nint _htOut, _htActivate, _htShared;
+    private readonly nint _routeScale, _bundle, _windowPlan;
     private readonly nint _htDense2, _htDense3, _htDense4, _htDense5, _htDense6, _htDense7;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -100,23 +101,73 @@ internal sealed unsafe partial class HipSession
         DeviceSpan partial, int splits, DeviceSpan selected = default, int active = 1, int rows = 1, DeviceSpan groups = default, bool tiles = false) =>
         ProjectCore(matrix, input, output, rotated, partial, splits, selected, active, rows, groups, tiles);
 
-    internal void ProjectExperts(in Ht4Matrix gate, in Ht4Matrix down, DeviceSpan input, DeviceSpan output,
-        DeviceSpan rotated, DeviceSpan partial, DeviceSpan selected, int rows, DeviceSpan groups)
+    internal void VerifyExperts(int rows, in Ht4Matrix gate, in Ht4Matrix down, in Ht4Matrix sharedGate,
+        in Ht4Matrix sharedUp, in Ht4Matrix sharedDown, DeviceSpan sharedScale, DeviceSpan input, DeviceSpan logits,
+        DeviceSpan selected, DeviceSpan weights, DeviceSpan scale, DeviceSpan groups, DeviceSpan rotated,
+        DeviceSpan shared, DeviceSpan partial, DeviceSpan output, DeviceSpan sharedOutput)
     {
         CheckOwner();
         if (gate is not { GateUp: true, Experts: 256, N: 1024, K: 2048 }
             || down is not { GateUp: false, Experts: 256, N: 2048, K: 512 }
-            || rows is < 2 or > Qwen4.VerifyRows || groups.Address == 0)
+            || sharedGate is not { GateUp: false, Experts: 1, N: 512, K: 2048, InterleavedBands: true }
+            || sharedUp is not { GateUp: false, Experts: 1, N: 512, K: 2048, InterleavedBands: true }
+            || sharedDown is not { GateUp: false, Experts: 1, N: 2048, K: 512 }
+            || rows is < 2 or > Qwen4.VerifyRows || shared.Address == rotated.Address
+            || shared.Address == partial.Address || shared.Address == input.Address)
         {
             throw new ArgumentException("Expected Qwen4 verification experts.");
         }
 
-        // Finish the gate/up reduction directly in the rotated basis of
-        // down_proj. Neither intermediate needs a separate allocation.
-        Need(rotated, DType.F32, (ulong)(rows * 8 * 512));
+        ulong count = (ulong)rows;
+        Need(input, DType.F32, count * 2048);
+        Need(logits, DType.F32, count * 256);
+        Need(selected, DType.I32, count * 8);
+        Need(groups, DType.I32, count * 8);
+        Need(weights, DType.F32, count * 8);
+        Need(scale, DType.F32, count);
+        Need(sharedScale, DType.U8, 16 * 4 + 2048 / 2 + 2048 / 16);
+        Need(rotated, DType.F32, count * 8 * 512);
+        Need(shared, DType.F32, count * 2048);
+        Need(gate.Left, DType.U8, 2048 * 2);
+        Need(sharedGate.Left, DType.U8, 2048 * 2);
         Need(down.Left, DType.U8, 256 * 512 * 2);
-        ProjectCore(gate, input, default, rotated, partial, 8, selected, 8, rows, groups, false, down.Left);
+        Need(sharedDown.Left, DType.U8, 512 * 2);
+        Need(sharedGate.Packed, DType.U8, 512 * 1024);
+        Need(sharedUp.Packed, DType.U8, 512 * 1024);
+        Need(sharedGate.Right, DType.U8, 512 * 2);
+        Need(sharedUp.Right, DType.U8, 512 * 2);
+
+        // Route and rotate both inputs before reusing partial sums. The
+        // loader has checked that the two shared left scales are identical.
+        Enqueue(_routeScale, 5, (uint)rows, new Qwen4.Step
+        {
+            A = logits.Address, B = selected.Address, C = weights.Address, D = input.Address,
+            E = sharedScale.Address, F = scale.Address, G = gate.Left.Address, H = rotated.Address,
+            I = sharedGate.Left.Address, J = shared.Address,
+        });
+        Enqueue(rows > 4 ? _windowPlan : _bundle, 1, 1,
+            new Qwen4.Step { A = selected.Address, B = groups.Address, T = rows });
+
+        ProjectCore(gate, default, default, rotated, partial, 8, selected, 8, rows, groups, false, down.Left, consume: true);
         ProjectCore(down, default, output, rotated, partial, 4, selected, 8, rows, groups, false, consume: true);
+
+        // Both dense halves have the same partial-sum layout as one
+        // routed expert per row. Reuse its fused activation and H128.
+        var packet = new Joint
+        {
+            A = new Segment { Packed = sharedGate.Packed.Address, Right = sharedGate.Right.Address, N = 512 },
+            B = new Segment { Packed = sharedUp.Packed.Address, Right = sharedUp.Right.Address, N = 512, First = 512 },
+            C = new Segment { First = 1024 },
+            D = new Segment { First = 1024 },
+            P = new Ht4Params
+            {
+                Left = sharedDown.Left.Address, Rotated = shared.Address, Partial = partial.Address,
+                K = 2048, N = 1024, Splits = 8, Count = 1, Active = 1, Rows = rows,
+            },
+        };
+        Enqueue(_htJoint[rows - 2], 8, 8, packet);
+        Enqueue(_htShared, (uint)(rows + 1) / 2, 1, packet);
+        ProjectCore(sharedDown, default, sharedOutput, shared, partial, 4, default, 1, rows, default, false, consume: true);
     }
 
     private void ProjectCore(in Ht4Matrix matrix, DeviceSpan input, DeviceSpan output, DeviceSpan rotated,

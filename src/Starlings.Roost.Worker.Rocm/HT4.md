@@ -42,3 +42,7 @@ The hardware harness reads the reordered buffers back and compares every block o
 For five to seven rows the router builds a group across two sets of 32 routes. Each group shares one expert and stores up to four one-based route indices in a 32-bit word. Zero marks an unused byte or a route handled by another group. A fifth match starts another group. Small windows and larger prompt batches retain the per-wave bit masks. Both formats write the original route slots so the weighted reduction order stays fixed.
 
 On the base verifier the last gate/up reduction also applies the right scales, SiLU product, down input scales and normalized H128. The down projection reads this rotated scratch directly. The serial and adapter paths still materialize the intermediate activations. The BF16 router stores 32-column tiles across all 256 outputs, with the original per-lane accumulation order.
+
+When the shared scales match, one launch computes top-eight routing, the shared expert score and both input rotations. The shared input uses the unused gate/up scratch until the routed projections finish. A second use of the fused activation kernel reads the two distinct dense right scale vectors and writes the shared down projection's rotated input. The output combination still applies the shared sigmoid before adding the eight weighted expert outputs in order.
+
+The grouped optimization is disabled when the input scales differ or an adapter is active. The hardware replay covers odd row counts, full and partial acceptance and rollback against this separate projection path.

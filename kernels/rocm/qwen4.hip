@@ -585,7 +585,7 @@ extern "C" __global__ void attention(Step p) { grouped_attention<1>(p); }
 
 // Deterministic top eight, lower expert ID breaking equal logits.
 // Keep eight candidates per lane. One wave per input, ties go to lower IDs.
-extern "C" __global__ void route(Step p) {
+__device__ inline void route_top(Step p) {
     unsigned lane = threadIdx.x;
     if (lane >= 32) return;
     const float* values = p.a + blockIdx.y * 256;
@@ -626,6 +626,37 @@ extern "C" __global__ void route(Step p) {
         }
     }
     if (lane < 8) weights[lane] = own / denom;
+}
+
+extern "C" __global__ void route(Step p) { route_top(p); }
+
+// Block zero routes with one wave and scores the shared expert with
+// another. Four independent blocks prepare the two input rotations.
+extern "C" __global__ void route_scale(Step p) {
+    if (blockIdx.x) {
+        bool shared = blockIdx.x >= 3;
+        const _Float16* left = reinterpret_cast<const _Float16*>(shared ? p.i : p.g);
+        float* output = (shared ? p.j : p.h) + blockIdx.y*2048;
+        unsigned lane = threadIdx.x&31;
+        unsigned base = ((blockIdx.x-1)%2)*1024 + (threadIdx.x/32)*128 + lane;
+        float a[4];
+        #pragma unroll
+        for (unsigned j=0; j<4; j++) a[j] = p.d[blockIdx.y*2048+base+32*j]*float(left[base+32*j]);
+        hadamard(a);
+        #pragma unroll
+        for (unsigned j=0; j<4; j++) output[base+32*j] = a[j]*0.08838834764831844f;
+        return;
+    }
+    if (threadIdx.x < 32) route_top(p);
+    else if (threadIdx.x < 64) {
+        unsigned lane = threadIdx.x&31;
+        float sum = 0.f;
+        #pragma unroll 16
+        for (unsigned j = lane; j < 2048; j += 32)
+            sum = fmaf(p.d[blockIdx.y*2048+j],q4c(p.e,j,2048),sum);
+        sum = wave_sum(sum);
+        if (!lane) p.f[blockIdx.y] = sum;
+    }
 }
 
 // For five to seven rows the route list no longer fits a wave32 ballot.
@@ -681,11 +712,12 @@ extern "C" __global__ void bundle(Step p) {
 }
 
 // Combine the gate and up transforms directly into the next rotated input.
-extern "C" __global__ void ht4_activate(Ht4Params p) {
+__device__ inline void activate(Ht4Params p, const _Float16* ur) {
     unsigned route = blockIdx.x * 2 + threadIdx.x/128;
     unsigned lane = threadIdx.x&31;
     unsigned base = ((threadIdx.x/32)&3)*128 + lane;
-    unsigned e = unsigned(p.experts[route]);
+    if (!p.experts && route >= p.rows) return;
+    unsigned e = p.experts ? unsigned(p.experts[route]) : 0;
     if (e >= p.count) return;
     float gate[4] = {}, up[4] = {};
     #pragma unroll
@@ -703,13 +735,20 @@ extern "C" __global__ void ht4_activate(Ht4Params p) {
     for (unsigned j = 0; j < 4; ++j) {
         unsigned i = base+32*j;
         float g = gate[j] * 0.08838834764831844f * float(p.right[e*1024+i]);
-        float u = up[j] * 0.08838834764831844f * float(p.right[e*1024+512+i]);
+        float u = up[j] * 0.08838834764831844f * float(ur[e*1024+i]);
         gate[j] = silu(g) * u * float(p.left[e*512+i]);
     }
     hadamard(gate);
     #pragma unroll
     for (unsigned j = 0; j < 4; ++j)
         p.rotated[route*512+base+32*j] = gate[j] * 0.08838834764831844f;
+}
+
+extern "C" __global__ void ht4_activate(Ht4Params p) { activate(p, p.right+512); }
+
+extern "C" __global__ void ht4_shared(Joint j) {
+    j.p.right = j.a.right;
+    activate(j.p,j.b.right);
 }
 
 extern "C" __global__ void gate_up(Step p) {

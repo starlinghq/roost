@@ -192,7 +192,10 @@ __device__ inline void ht4_part(Ht4Params p) {
                             + Index(row)*pitch*(p.bands ? 1 : tiles)*32 + within*32 + lane;
     const float* input = p.rotated + (Gate ? Index(blockIdx.z/p.active)*p.k : Index(blockIdx.z)*p.k) + (lane >= 16 ? 8 : 0);
     float acc0 = 0, acc1 = 0;
-    for (unsigned t = blockIdx.y; t < tiles; t += p.splits) {
+    unsigned iters = (tiles + p.splits-1 - blockIdx.y) / p.splits;
+    #pragma unroll 2
+    for (unsigned k=0; k<iters; ++k) {
+        unsigned t = blockIdx.y + k*p.splits;
         // An ungrouped projection consumes each word once. Grouped prompt
         // launches can revisit the same expert in other route bundles.
         const unsigned* src = weights + Index(t)*(p.bands ? p.bands*8 : pitch)*32;
