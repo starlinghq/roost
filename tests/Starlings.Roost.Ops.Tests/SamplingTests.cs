@@ -79,6 +79,25 @@ public sealed class SamplingTests
     }
 
     [Fact]
+    public void ConcentratedUntruncatedDrawsMatchSortedMassIncludingATie()
+    {
+        const int Vocab = 8192;
+        float[] row = [.. Enumerable.Repeat(-900f, Vocab)];
+        row[4040] = 8f;
+        row[37] = 8f;
+        row[8001] = 7f;
+        double norm = 2 + Math.Exp(-1);
+        double first = 1 / norm;
+        double mass = first + first + (Math.Exp(-1) / norm);
+        for (ulong offset = 0; offset < 128; ++offset)
+        {
+            double draw = CpuPhilox.Uniform(119, offset) * mass;
+            int expected = draw < first ? 37 : draw < first + first ? 4040 : 8001;
+            Assert.Equal([expected], Run(row, Vocab, 1, 0, 1, 0, 119, offset));
+        }
+    }
+
+    [Fact]
     public void StrideZeroMeansVocabAndAStrideBelowVocabThrows()
     {
         // Two rows, greedy: row 0 -> 0, row 1 -> 1 (matches Argmax with Stride 0).
