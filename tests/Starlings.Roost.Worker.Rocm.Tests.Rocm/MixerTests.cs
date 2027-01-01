@@ -30,10 +30,13 @@ internal static class MixerTests
             var reference = Evaluate(false);
             if (!down)
             {
-                var window = Evaluate(false, window: true);
-                if (!window.Main.AsSpan(0, 4 * n).SequenceEqual(reference.Main.AsSpan(0, 4 * n)))
+                for (int count = 2; count <= Qwen4.VerifyRows; ++count)
                 {
-                    throw new InvalidDataException("Four-row mixer mismatch.");
+                    var window = Evaluate(false, count);
+                    if (!window.Main.AsSpan(0, count * n).SequenceEqual(reference.Main.AsSpan(0, count * n)))
+                    {
+                        throw new InvalidDataException($"Mixer mismatch at width {count}.");
+                    }
                 }
             }
 
@@ -66,7 +69,7 @@ internal static class MixerTests
                 return w;
             }
 
-            (float[] Main, float[] Extra) Evaluate(bool tiles, bool window = false)
+            (float[] Main, float[] Extra) Evaluate(bool tiles, int count = Rows)
             {
                 float[] main = new float[(Rows + 1) * n], extra = new float[(Rows + 1) * 4];
                 Array.Fill(main, float.NaN);
@@ -75,12 +78,12 @@ internal static class MixerTests
                 var other = gpu.Allocate((ulong)extra.Length, DType.F32);
                 gpu.Upload<float>(result, main);
                 gpu.Upload<float>(other, extra);
-                int count = window ? 4 : Rows;
+                bool window = count != Rows;
                 var step = new Qwen4.Step
                 {
                     A = src.Address, B = weights.Address, C = result.Address, D = injection.Address, E = other.Address, T = count,
                 };
-                gpu.Enqueue(gpu.Lookup(window ? "mix_up4" : (tiles ? "wmma_" : "mix_") + suffix),
+                gpu.Enqueue(gpu.Lookup(window ? "mix_window_up" : (tiles ? "wmma_" : "mix_") + suffix),
                     tiles ? (down ? 3u : 64u) : (down ? 33u : 1024u), window ? 1u : tiles ? (Rows + 15) / 16u : Rows, step);
                 gpu.Download<float>(result, main);
                 gpu.Download<float>(other, extra);

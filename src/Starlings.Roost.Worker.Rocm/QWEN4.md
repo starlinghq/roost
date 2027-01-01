@@ -19,3 +19,9 @@ tools/gpu-lease run --device gfx1151 --need-mib 24576 --stream F -- \
 ```
 
 [Observed IDs and first-token logits](../../tests/Starlings.Roost.Worker.Rocm.Tests.Rocm/results/qwen4-smoke.jsonl) omit timing. On a Radeon 8060S these prompts generated the capital of France, the sum of 23 and 19, and the start of a Python function. The first and final outputs agreed for 18 tokens. The short smoke prompts were constructed with literal conversational framing. Use the model's full chat template for engine comparisons.
+
+## Adaptive greedy verification
+
+With the v2 draft enabled, greedy decoding verifies up to six inputs per step. After each draft proposal the worker computes its top-token probability over the configured draft vocabulary. It multiplies the corresponding acceptance estimates from the checkpoint's 50-bin `mtp.spec_cost.cal_g` table. Below 0.55 it stops extending the candidate and verifies the prefix including that proposal. This threshold is a scheduling heuristic. The target still scores the entire vocabulary and supplies every returned ID. Sampled verification keeps its four-row limit. Adapter requests bypass drafting.
+
+Six rows leave at most five unaccepted inputs in the eight-entry convolution ring, preserving all three history positions needed at the next step. The worker reserves six DeltaNet snapshots per layer with the draft enabled. The hardware `--mtp-check` harness compares forced acceptance lengths against serial distributions and checks adaptive greedy tokens against serial argmax.

@@ -13,7 +13,7 @@ internal sealed unsafe partial class HipSession
     private readonly nint _htGrouped;
     private readonly nint _htWmma;
     private readonly nint _htOut;
-    private readonly nint _htDense4;
+    private readonly nint _htDense2, _htDense3, _htDense4, _htDense5, _htDense6;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Ht4Params
@@ -118,6 +118,10 @@ internal sealed unsafe partial class HipSession
 
             uint bundles = count > 1 ? 256u + ((uint)(rows * active) / 16) : (uint)(rows + 15) / 16;
             Enqueue(_htWmma, (uint)n / 128, (uint)splits, p, bundles);
+        }
+        else if (count == 1 && rows is 2 or 3 or 5 or 6)
+        {
+            Enqueue(rows switch { 2 => _htDense2, 3 => _htDense3, 5 => _htDense5, _ => _htDense6 }, (uint)n / 128, (uint)splits, p);
         }
         else if (count == 1 && rows % 4 == 0)
         {
