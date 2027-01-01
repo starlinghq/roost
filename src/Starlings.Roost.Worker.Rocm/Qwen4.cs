@@ -31,7 +31,7 @@ internal sealed partial class Qwen4 : IDisposable
     private readonly DeviceSpan _normalized, _low, _gate, _inject, _mixed;
     private readonly DeviceSpan _qkv, _z, _a, _b, _values, _result, _tableRow, _pleHistory;
     private readonly DeviceSpan _logits, _rotated, _partial;
-    private readonly DeviceSpan _expertIds, _expertGates, _expertWeights, _gateUp, _active, _expertOut;
+    private readonly DeviceSpan _groups, _expertIds, _expertGates, _expertWeights, _gateUp, _active, _expertOut;
     private readonly DeviceSpan _sharedGate, _sharedUp, _shared, _sharedOut, _sharedWeight;
     private int _position;
     private int _last = Eos, _previous = Eos;
@@ -39,7 +39,7 @@ internal sealed partial class Qwen4 : IDisposable
     internal int Position => _position;
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct Step
+    internal struct Step
     {
         internal nint A, B, C, D, E, F, G, H, I, J;
         internal int X, Y, Z, T;
@@ -75,6 +75,7 @@ internal sealed partial class Qwen4 : IDisposable
                 _values = Alloc(4096 * Chunk);
                 _tableRow = Alloc(2049 * Chunk);
                 _pleHistory = Alloc(8192 * 3 * ConvRing);
+                _groups = _gpu.Allocate(8 * Chunk, DType.I32);
                 _expertIds = _gpu.Allocate(8 * Chunk, DType.I32);
                 _expertGates = Alloc(256 * Chunk);
                 _expertWeights = Alloc(8 * Chunk);
@@ -304,7 +305,8 @@ internal sealed partial class Qwen4 : IDisposable
         var matrix = _matrices[name];
         bool experts = matrix.Experts > 1;
         int split = matrix.N == Vocab ? 1 : matrix.K <= 512 ? 4 : 8;
-        _gpu.Project(matrix, input, output, _rotated, _partial, split, experts ? _expertIds : default, experts ? 8 : 1, _rows);
+        _gpu.Project(matrix, input, output, _rotated, _partial, split, experts ? _expertIds : default, experts ? 8 : 1, _rows,
+            experts && _rows > 1 ? _groups : default);
         ApplyAdapter(name, matrix, input, output);
     }
 
@@ -342,17 +344,26 @@ internal sealed partial class Qwen4 : IDisposable
         Project(p + "out_proj", _normalized, _result);
     }
 
-    private void Attention(string p, int i)
+    private void Attention(string p, int i, bool cacheOnly = false)
     {
-        Project(p + "q_proj", _mixed, _qkv);
+        if (!cacheOnly)
+        {
+            Project(p + "q_proj", _mixed, _qkv);
+        }
+
         Project(p + "k_proj", _mixed, _a);
         Project(p + "v_proj", _mixed, _b);
-        Run("attention_prepare", 18, _qkv, _a, _b, _weights[p + "q_norm.weight"], _weights[p + "k_norm.weight"],
-            _history[i], _state[i], x: _position);
+        Run("attention_prepare", cacheOnly ? 2 : 18, _qkv, _a, _b, _weights[p + "q_norm.weight"], _weights[p + "k_norm.weight"],
+            _history[i], _state[i], x: _position, y: cacheOnly ? 16 : 0);
         Project(p + "indexer.index_qk_proj", _mixed, _indexQk);
         Run("index_scatter", 1, _indexQk, _tail[i], x: _position);
-        Run("index_prepare", 5, _indexQk, _weights[p + "indexer.q_layernorm.weight"],
-            _weights[p + "indexer.k_layernorm.weight"], _tail[i], _indexed[i], x: _position);
+        Run("index_prepare", cacheOnly ? 1 : 5, _indexQk, _weights[p + "indexer.q_layernorm.weight"],
+            _weights[p + "indexer.k_layernorm.weight"], _tail[i], _indexed[i], x: _position, y: cacheOnly ? 4 : 0);
+        if (cacheOnly)
+        {
+            return;
+        }
+
         int groups = (_position + _rows) / 4;
         if (groups > 512)
         {
@@ -368,6 +379,11 @@ internal sealed partial class Qwen4 : IDisposable
     {
         Run("linear", 32, _mixed, _weights[p + "gate.weight"], _expertGates, y: 256);
         Run("route", 1, _expertGates, _expertIds, _expertWeights);
+        if (!_drafting && _rows > 1)
+        {
+            Run("bundle", 1, _expertIds, _groups, recurrent: true);
+        }
+
         Project(p + "experts.gate_up_proj", _mixed, _gateUp);
         Run("gate_up", 16, _gateUp, _active);
         Project(p + "experts.down_proj", _active, _expertOut);

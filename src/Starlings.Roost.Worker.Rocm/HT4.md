@@ -18,3 +18,9 @@ tools/gpu-lease run --device gfx1151 --need-mib 2048 --stream F -- dotnet "$app"
 ```
 
 All 1,687 text tensors and the single sidecar tensor passed file verification. [The GPU run](../../tests/Starlings.Roost.Worker.Rocm.Tests.Rocm/results/gfx1151-ht4.txt) covered seven matrices with split counts 1, 3 and 8. The input values are synthetic. The test scans every output for nonfinite values, then compares selected 128-row bands including both halves of the interleaved gate/up weights. The CPU reference uses a serial nibble decoder, an independently pinned 65,536-entry table digest and direct double-precision transforms. Expert IDs are 255, 0, 79 and 1 in that order. Local experimental limits are relative L2 below 0.000003 and peak error divided by reference RMS below 0.00002. These checks do not replace the Roost conformance suite or imply whole-model parity.
+
+## Prompt and verification rows
+
+When four neighboring positions select the same expert, the worker can decode a packed weight once and apply it to several independent inputs. One 32-lane wave identifies matching expert IDs among four consecutive top-eight routing decisions. The output rows retain their original order. Dense four-row groups use a separate shared decode path and other dense sizes retain the ordinary kernel.
+
+[Hardware results for 48 projections](../../tests/Starlings.Roost.Worker.Rocm.Tests.Rocm/results/gfx1151-ht4-batch.txt) cover split counts 1, 3 and 8. In addition to the single-row cases, the harness checks 4, 7 and 28 rows with distinct activation vectors for a dense projection and both expert projections. The routing fixture includes singleton, double, triple and quadruple matches, a partial group and IDs 0 and 255. Every row contributes an independently evaluated output band to the error checks.
