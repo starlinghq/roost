@@ -64,9 +64,9 @@ internal static class Program
             throw new InvalidOperationException("Run the hardware tests through tools/gpu-lease.");
         }
 
-        if (args is ["--mtp-check", var model, var ngram, var drafter])
+        if (args is ["--mtp-check", var model, var ngram, var drafter, ..] && args.Length <= 5)
         {
-            VerificationTests.Run(model, ngram, drafter);
+            VerificationTests.Run(model, ngram, drafter, args.Length == 5 ? args[4] : null);
             return;
         }
 

@@ -21,7 +21,8 @@ internal sealed partial class Qwen4 : IDisposable
     };
 
     private bool _canJoin = true;
-    private bool Join => _canJoin && Window && !_drafting && _adapted is null;
+    private bool _unfused;
+    private bool Join => _canJoin && Window && !_drafting && !_unfused;
     private bool Window => _verifying && _rows is >= 2 and <= VerifyRows;
     private bool UseTiles => _tiledPrompt && _rows >= 16;
     internal const int Vocab = 248320;
@@ -575,7 +576,7 @@ internal sealed partial class Qwen4 : IDisposable
             throw new ArgumentOutOfRangeException(nameof(slot));
         }
 
-        _speculate = speculate && _hasDraft && slot == -1;
+        _speculate = speculate && _hasDraft;
         _traceBank = _acceptedUpdates = 0;
         _queued = -1;
         _adapted = slot == -1 ? null : _selections[slot];
@@ -643,6 +644,7 @@ internal sealed partial class Qwen4 : IDisposable
                 Ple();
             }
 
+            _unfused = _adapted?.Unfused[2 * i] == true;
             Mix(layer + "attn_hyper_connection.", update: i > 1, joint: Join);
             if ((i % 4) == 3)
             {
@@ -653,6 +655,7 @@ internal sealed partial class Qwen4 : IDisposable
                 Delta(layer + "linear_attn.", i);
             }
 
+            _unfused = _adapted?.Unfused[(2 * i) + 1] == true;
             Mix(layer + "mlp_hyper_connection.", update: true);
             FeedForward(layer + "mlp.");
             if (i is 0 or 39)
