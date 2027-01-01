@@ -21,7 +21,7 @@ curl -fsS http://127.0.0.1:18742/v1/chat/completions -H 'Content-Type: applicati
   -d '{"model":"qwen4-35b-a3b-abliterated","messages":[{"role":"user","content":"What is 23 + 19? Answer with the number only."}],"temperature":0,"max_tokens":128,"chat_template_kwargs":{"enable_thinking":true}}'
 ```
 
-The sample uses Roost's process isolation, C2 transport, host sampler and server. One sequence fits at a time with a 2,048-token total budget. Prompt chunks have at most 32 tokens. Requests must start at position zero and continue with the same handle. Text chat uses off or low reasoning. No vision, tools or prefix reuse. The endpoint has no authentication. Keep it on loopback behind an authenticated gateway. This profile is for testing.
+The sample uses Roost's process isolation, C2 transport, host sampler and server. One sequence fits at a time with a 16,384-token total budget. Prompt chunks have at most 32 tokens. Requests must start at position zero and continue with the same handle. Text chat uses off or low reasoning. No vision, tools or prefix reuse. The endpoint has no authentication. Keep it on loopback behind an authenticated gateway. This profile is for testing.
 
 On Radeon 8060S the arithmetic example returned 42 with separate reasoning, and a one-word geography prompt returned Rome. Longer reasoning can exhaust the total budget. Generated answers and timing can change across builds.
 

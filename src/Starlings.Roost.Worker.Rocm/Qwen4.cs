@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Starlings.Roost.Abi;
+using Starlings.Roost.Strix;
 
 namespace Starlings.Roost.Worker.Rocm;
 
@@ -8,7 +9,7 @@ namespace Starlings.Roost.Worker.Rocm;
 internal sealed partial class Qwen4 : IDisposable
 {
     internal const int Vocab = 248320;
-    internal const int Capacity = 2048;
+    internal const int Capacity = Qwen4Assets.Blocks * Qwen4Assets.BlockSize;
     private const int Eos = 248044;
     private const string Table = "layers.1.ple.ngram_embedding.weight";
     private readonly HipSession _gpu;
@@ -16,6 +17,9 @@ internal sealed partial class Qwen4 : IDisposable
     private readonly Dictionary<string, nint> _functions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DeviceSpan> _weights = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Ht4Matrix> _matrices = new(StringComparer.Ordinal);
+    private readonly DeviceSpan[] _indexed = new DeviceSpan[40];
+    private readonly DeviceSpan[] _tail = new DeviceSpan[40];
+    private readonly DeviceSpan _indexQk, _scores, _chosen;
     private readonly DeviceSpan[] _state = new DeviceSpan[40];
     private readonly DeviceSpan[] _history = new DeviceSpan[40];
     private readonly ulong[] _multipliers, _offsets, _sizes;
@@ -49,6 +53,9 @@ internal sealed partial class Qwen4 : IDisposable
             _gpu = new HipSession();
             try
             {
+                _indexQk = Alloc(640);
+                _scores = Alloc(Capacity / 4);
+                _chosen = _gpu.Allocate(513, DType.I32);
                 _rotated = Alloc(16384);
                 _partial = Alloc(Vocab);
                 _residual = Alloc(8192);
@@ -217,6 +224,11 @@ internal sealed partial class Qwen4 : IDisposable
                 Projection(p + "o_proj", 2048, 4096);
                 Weight(p + "q_norm.weight", 0, 256);
                 Weight(p + "k_norm.weight", 0, 256);
+                Projection(p + "indexer.index_qk_proj", 640, 2048);
+                Weight(p + "indexer.q_layernorm.weight", 0, 128);
+                Weight(p + "indexer.k_layernorm.weight", 0, 128);
+                _indexed[i] = Alloc((Capacity / 4) * 128);
+                _tail[i] = Alloc(128);
                 _history[i] = Alloc(Capacity * 512);
                 _state[i] = Alloc(Capacity * 512);
             }
@@ -316,7 +328,18 @@ internal sealed partial class Qwen4 : IDisposable
         Project(p + "v_proj", _mixed, _b);
         Run("attention_prepare", 18, _qkv, _a, _b, _weights[p + "q_norm.weight"], _weights[p + "k_norm.weight"],
             _history[i], _state[i], x: _position);
-        Run("attention", 16, _qkv, _history[i], _state[i], _values, x: _position);
+        Project(p + "indexer.index_qk_proj", _mixed, _indexQk);
+        Run("index_prepare", 5, _indexQk, _weights[p + "indexer.q_layernorm.weight"],
+            _weights[p + "indexer.k_layernorm.weight"], _tail[i], _indexed[i], x: _position);
+        int groups = (_position + 1) / 4;
+        if (groups > 512)
+        {
+            Run("index_score", (groups + 7) / 8, _indexQk, _indexed[i], _scores, x: groups);
+            Run("index_select", 1, _scores, _chosen, x: groups);
+        }
+
+        int last = groups > 512 ? 2047 + ((_position + 1) % 4) : _position;
+        Run("attention", 16, _qkv, _history[i], _state[i], _values, groups > 512 ? _chosen : default, x: last);
         Project(p + "o_proj", _values, _result);
     }
 

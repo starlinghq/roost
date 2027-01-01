@@ -25,7 +25,7 @@ if (!Qwen4Assets.Matches(tokenizer, Qwen4Assets.TokenizerHash))
     throw new InvalidDataException("Tokenizer digest mismatch.");
 }
 
-const int StateFloats = (30 * ((32 * 128 * 128) + (3 * 8192))) + (9 * 8192);
+const int StateFloats = (30 * ((32 * 128 * 128) + (3 * 8192))) + (9 * 8192) + (10 * 128);
 var profile = new RoostModelProfile
 {
     ModelId = Qwen4Assets.Name,
@@ -49,7 +49,7 @@ var profile = new RoostModelProfile
             Name = "attention", Index = 0, Kind = StateGroupKind.Full,
             Layers = [.. Enumerable.Range(0, 10).Select(i => new LayerKvShape((i * 4) + 3, 2, 256))],
             BlockSize = Qwen4Assets.BlockSize, DType = DType.F32,
-            BytesPerBlock = 10L * 2 * 512 * sizeof(float) * Qwen4Assets.BlockSize,
+            BytesPerBlock = 10L * ((2 * 512) + 32) * sizeof(float) * Qwen4Assets.BlockSize,
         },
         new StateGroupDescriptor
         {
