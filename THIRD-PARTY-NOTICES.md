@@ -524,3 +524,7 @@ The text of the licence for FlashInfer and vLLM, copied from vLLM's `LICENSE` at
 
 The kernel libraries link the shared CUDA runtime, and Gemm and LmHead call cuBLASLt (S2, R-017). Both come from the CUDA toolkit
 under the NVIDIA CUDA EULA, linked dynamically and not part of the kernel assets; their redistribution terms belong to the decision 5 licence review and are not asserted here.
+
+## HGN1 interoperability reference
+
+The [1bit-MONSTER/engine converter](https://github.com/1bit-MONSTER/engine/blob/a2330baa44f451d309ca0e8f1ffcfaf2efb3258b/tools/hgn_to_gguf.py) at `a2330baa44f451d309ca0e8f1ffcfaf2efb3258b` (Apache License 2.0, text above) documents the pk16 format used for interoperability. Roost implements the reader and GPU operations independently. No converter code or weights are distributed here.

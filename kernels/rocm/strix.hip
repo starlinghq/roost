@@ -97,3 +97,130 @@ extern "C" __global__ void lora_expand(LoraParams p) {
     else if (p.dtype == 2) expand<2>(p);
     else expand<3>(p);
 }
+
+// HGN1 HT4, codec 0x1308. Each band of 128 output channels comprises eight
+// 16-row tiles per input tile. The two transforms are normalized H128.
+struct Ht4Params {
+    const float* input;
+    const unsigned* packed;
+    const _Float16* left;
+    const _Float16* right;
+    const int* experts;
+    float* rotated;
+    float* partial;
+    float* output;
+    unsigned k, n, splits, gate_up, count;
+};
+static_assert(sizeof(Ht4Params) == 88);
+
+__device__ inline void butterfly(float& lo, float& hi) {
+    float x = lo;
+    lo = x + hi;
+    hi = x - hi;
+}
+
+__device__ inline void hadamard(float (&a)[4]) {
+    // Each lane owns the same column of four consecutive groups of 32.
+    #pragma unroll
+    for (unsigned bit = 1; bit < 32; bit *= 2) {
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            float other = __shfl_xor(a[j], bit, 32);
+            a[j] = other + ((threadIdx.x & bit) ? -a[j] : a[j]);
+        }
+    }
+    butterfly(a[0], a[1]);
+    butterfly(a[2], a[3]);
+    butterfly(a[0], a[2]);
+    butterfly(a[1], a[3]);
+}
+
+extern "C" __global__ void ht4_input(Ht4Params p) {
+    unsigned lane = threadIdx.x & 31;
+    unsigned i = (blockIdx.x * 8 + threadIdx.x / 32) * 128 + lane;
+    if (i >= p.k) return;
+    unsigned row = blockIdx.y;
+    unsigned e = p.experts && !p.gate_up ? unsigned(p.experts[row]) : 0;
+    if (e >= p.count) return;
+    float a[4];
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned col = i + 32*j;
+        a[j] = p.input[Index(row)*p.k + col] * float(p.left[Index(e)*p.k + col]);
+    }
+    hadamard(a);
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j)
+        p.rotated[Index(row)*p.k + i + 32*j] = a[j] * 0.08838834764831844f;
+}
+
+__device__ inline float pk16(unsigned state) {
+    unsigned w = ((state * 0x8d27u) & 65535u) | ((state * 0xb27bu) << 16);
+#if __has_builtin(__builtin_amdgcn_sad_u8)
+    unsigned x = __builtin_amdgcn_sad_u8(w, 0u, 1024u);
+#else
+    unsigned pairs = (w & 0x00ff00ffu) + ((w >> 8) & 0x00ff00ffu);
+    unsigned x = 1024u + (pairs & 65535u) + (pairs >> 16);
+#endif
+    return float(_Float16(fmaf(float(x), 0.00676727294921875f, -10.3828125f)));
+}
+
+// One workgroup reads 128 consecutive output rows. Each 32-lane group loads
+// a 128-byte tile and shares the preceding 12 bits by shuffle, including wraparound.
+template<bool Gate>
+__device__ inline void ht4_part(Ht4Params p) {
+    const unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const unsigned expert = p.experts ? unsigned(p.experts[blockIdx.z]) : 0;
+    if (expert >= p.count) return;
+    const unsigned band = blockIdx.x, tiles = p.k / 16;
+    const unsigned row = Gate ? band % 4 : band;
+    const unsigned pitch = Gate ? 16 : 8;
+    const unsigned within = wave + (Gate && band >= 4 ? 8 : 0);
+    const unsigned* weights = p.packed + Index(expert)*p.n*(p.k / 8)
+                            + Index(row)*pitch*tiles*32 + within*32 + lane;
+    const float* input = p.rotated + (Gate ? 0 : Index(blockIdx.z)*p.k) + (lane >= 16 ? 8 : 0);
+    float acc0 = 0, acc1 = 0;
+    for (unsigned t = blockIdx.y; t < tiles; t += p.splits) {
+        unsigned word = weights[Index(t)*pitch*32];
+        unsigned previous = __shfl(word, (lane + 31) & 31, 32);
+        Index stream = (Index(previous) << 32) | word;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; j += 2) {
+            unsigned a = unsigned(stream >> (28 - 4*j));
+            unsigned b = unsigned(stream >> (24 - 4*j));
+            acc0 = fmaf(pk16(a), input[t*16 + j], acc0);
+            acc1 = fmaf(pk16(b), input[t*16 + j + 1], acc1);
+        }
+    }
+    float dot = acc0 + acc1;
+    dot += __shfl_xor(dot, 16, 32);
+    if (lane < 16) {
+        Index offset = (Index(blockIdx.z)*p.splits + blockIdx.y)*p.n;
+        p.partial[offset + band*128 + wave*16 + lane] = dot;
+    }
+}
+
+extern "C" __global__ void ht4_dot(Ht4Params p) {
+    if (p.gate_up) ht4_part<true>(p);
+    else ht4_part<false>(p);
+}
+
+extern "C" __global__ void ht4_output(Ht4Params p) {
+    unsigned i = (blockIdx.x * 8 + threadIdx.x / 32) * 128 + (threadIdx.x & 31);
+    if (i >= p.n) return;
+    unsigned e = p.experts ? unsigned(p.experts[blockIdx.y]) : 0;
+    if (e >= p.count) return;
+    float a[4] = {};
+    for (unsigned s = 0; s < p.splits; ++s) {
+        const float* tmp = p.partial + (Index(blockIdx.y)*p.splits + s)*p.n + i;
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) a[j] += tmp[32*j];
+    }
+    hadamard(a);
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned col = i + 32*j;
+        p.output[Index(blockIdx.y)*p.n + col] =
+            a[j] * 0.08838834764831844f * float(p.right[Index(e)*p.n + col]);
+    }
+}
