@@ -22,13 +22,15 @@ tools/gpu-lease run --device gfx1151 --need-mib 24576 --stream F -- \
 
 [Observed IDs and first-token logits](../../tests/Starlings.Roost.Worker.Rocm.Tests.Rocm/results/qwen4-smoke.jsonl) omit timing. On a Radeon 8060S these prompts generated the capital of France, the sum of 23 and 19, and the start of a Python function. The first and final outputs agreed for 18 tokens. The short smoke prompts were constructed with literal conversational framing. Use the model's full chat template for engine comparisons.
 
-## Adaptive greedy verification
+## Adaptive verification
 
-With the v2 draft enabled, greedy decoding verifies up to seven inputs per step. After each draft proposal the worker computes its top-token probability over the configured draft vocabulary. It looks up the most recent proposal's acceptance estimate in the checkpoint's 50-bin `mtp.spec_cost.cal_g` table. Below 0.75 it stops extending the candidate and verifies the prefix including that proposal. This threshold is a scheduling heuristic. The target still scores the entire vocabulary and supplies every returned ID. Sampled verification keeps its four-row limit. Adapter requests bypass drafting.
+With the v2 draft enabled, greedy decoding verifies up to seven inputs per step. After each draft proposal the worker computes its top-token probability over the configured draft vocabulary. It looks up the most recent proposal's acceptance estimate in the checkpoint's 50-bin `mtp.spec_cost.cal_g` table. Below 0.75 it stops extending the candidate and verifies the prefix including that proposal. This threshold is a scheduling heuristic. The target still scores the entire vocabulary and supplies every returned ID. Sampled verification uses the companion `mtp.spec_cost.cal_s` table with the same threshold and window limit. Confidence only determines the work scheduled. The host sampler receives a full target distribution for each actual draw and advances its state only when requested.
+
+The draft projections use the original weights for every adapter selection. The target applies the selected factors to every verification row. Affected attention and feed-forward blocks take the individual projection path so joined projections cannot skip an update. A new request resets all queued work, including when switching between adapter selections.
 
 Seven rows leave at most six unaccepted inputs in the sixteen-entry convolution ring, preserving all three history positions needed at the next step. The worker retains one DeltaNet matrix per layer plus two alternating buffers of compact updates when drafting. The hardware `--mtp-check` harness compares forced acceptance lengths against serial distributions and checks adaptive greedy tokens against serial argmax.
 
-The greedy worker can queue the next proposal as it returns an accepted window. Only the draft block advances during this overlap. The next verification consumes the proposal after validating the sequence, position and input token. The worker skips this work at accepted stops and when the token budget or context cannot hold two more positions. A reset discards the queued result.
+The worker can queue the next proposal after the last accepted draw of a window. Only the draft block advances during this overlap. The next verification consumes the proposal after validating the sequence, position and input token. The worker skips this work at accepted stops and when the token budget or context cannot hold two more positions. A reset discards the queued result.
 
 ## Q8 input layout
 

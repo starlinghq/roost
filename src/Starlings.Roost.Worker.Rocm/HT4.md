@@ -21,13 +21,13 @@ All 1,687 text tensors and the single sidecar tensor passed file verification. [
 
 ## Prompt and verification rows
 
-When four neighboring positions select the same expert, the worker can decode a packed weight once and apply it to several independent inputs. One 32-lane wave identifies matching expert IDs among four consecutive top-eight routing decisions. The output rows retain their original order. Dense four-row groups use a separate shared decode path and other dense sizes retain the ordinary kernel.
+The worker decodes each packed word once for up to four positions that select the same expert. For eight through 128 exact prompt positions, one block groups all top-eight routing decisions by expert. The first route in each group holds a two-bit count modulo four and up to three ten-bit route IDs. Other route slots hold zero. All output rows keep their original positions. A dense tail with fewer than four rows repeats the last live input and suppresses the extra writes.
 
 [Hardware results for 48 projections](../../tests/Starlings.Roost.Worker.Rocm.Tests.Rocm/results/gfx1151-ht4-batch.txt) cover split counts 1, 3 and 8. In addition to the single-row cases, the harness checks 4, 7 and 28 rows with distinct activation vectors for a dense projection and both expert projections. The routing fixture includes singleton, double, triple and quadruple matches, a partial group and IDs 0 and 255. Every row contributes an independently evaluated output band to the error checks.
 
 ## Shared verifier projections
 
-For two to seven verifier rows, projections with the same input and identical left scale vectors can reuse one rotation. The model loader compares the scales for each group. Any difference disables grouping. The eligible groups are the DeltaNet input and gate, the attention query/key/value and index projections, and the shared expert gate and up projections. Each output uses its own right scales. Groups occupy disjoint 128-column bands of the same eight-way reduction scratch. The serial, adapter and draft paths keep individual projection calls.
+For two to seven verifier rows, projections with the same input and identical left scale vectors can reuse one rotation. The model loader compares the scales for each group. Any difference disables grouping. The eligible groups are the DeltaNet input and gate, the attention query/key/value and index projections, and the shared expert gate and up projections. Each output uses its own right scales. Groups occupy disjoint 128-column bands of the same eight-way reduction scratch. Serial and draft paths keep individual projection calls. An adapter disables joining only in the affected attention or feed-forward block. The vocabulary projection applies its adapters independently.
 
 The hardware HT4 suite checks router tie order and normalized weights. The verification replay also compares complete distributions from the grouped path against separate serial projections after partial and full window acceptance.
 

@@ -18,7 +18,7 @@ internal sealed partial class Qwen4
     };
     private bool _speculate, _drafting, _verifying;
     private int _traceBank, _acceptedUpdates;
-    private float[] _calibration = [];
+    private float[] _calibration = [], _sampleCalibration = [];
     private float _confidence;
     private int _queued = -1;
     private DeviceSpan _draftResidual, _carry, _tokens, _best, _ids, _winner;
@@ -33,17 +33,24 @@ internal sealed partial class Qwen4
     private void LoadDraft(string path)
     {
         using var draft = new HgnFile(path);
-        const string Calibration = "mtp.spec_cost.cal_g";
-        var bins = draft[Calibration];
-        if (bins.Storage != 1 || bins.Bytes != 50 * sizeof(float))
-        {
-            throw new InvalidDataException("Expected 50 greedy acceptance bins.");
-        }
+        _calibration = Calibration("mtp.spec_cost.cal_g");
+        _sampleCalibration = Calibration("mtp.spec_cost.cal_s");
 
-        _calibration = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(draft.Read(Calibration)).ToArray();
-        if (!Array.TrueForAll(_calibration, p => p is >= 0 and <= 1))
+        float[] Calibration(string name)
         {
-            throw new InvalidDataException("Invalid greedy acceptance probabilities.");
+            var bins = draft[name];
+            if (bins.Storage != 1 || bins.Bytes != 50 * sizeof(float))
+            {
+                throw new InvalidDataException($"Expected 50 acceptance bins for {name}.");
+            }
+
+            var values = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(draft.Read(name)).ToArray();
+            if (!Array.TrueForAll(values, p => p is >= 0 and <= 1))
+            {
+                throw new InvalidDataException($"Invalid acceptance probabilities for {name}.");
+            }
+
+            return values;
         }
 
         void Load(string name, uint type, params int[] shape)
@@ -266,15 +273,15 @@ internal sealed partial class Qwen4
     }
 
     // The draft proposes only. Every returned ID comes from a target row.
-    private int Propose(int first, Span<int> inputs, out int width, bool adapt = false)
+    private int Propose(int first, Span<int> inputs, out int width, float[]? calibration)
     {
         if (!_speculate || _position == 0 || inputs.Length is < 1 or > VerifyRows || inputs.Length > Capacity - _position)
         {
-            throw new InvalidOperationException("Speculation requires a primed base model and a bounded verification window.");
+            throw new InvalidOperationException("Speculation requires a primed target model and a bounded verification window.");
         }
 
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)first, (uint)Vocab);
-        if (_queued >= 0 && (_queued != first || !adapt))
+        if (_queued >= 0 && (_queued != first || calibration is null))
         {
             throw new InvalidOperationException("Unexpected pending draft.");
         }
@@ -285,7 +292,7 @@ internal sealed partial class Qwen4
         width = inputs.Length;
         for (int i = 1; i < inputs.Length; ++i)
         {
-            bool more = adapt && i + 1 < inputs.Length;
+            bool more = calibration is not null && i + 1 < inputs.Length;
             if (i == 1 && _queued >= 0)
             {
                 FinishTopOne(inputs.Slice(1, 1), true);
@@ -296,12 +303,12 @@ internal sealed partial class Qwen4
                 inputs[i] = Draft(inputs.Slice(i - 1, 1), true, start + i - 2, true, more);
             }
 
-            if (more)
+            if (more && calibration is not null)
             {
                 // Use the checkpoint's estimate for the most recent proposal.
                 // Keep that proposal. Only the target chooses output IDs.
-                int bin = Math.Clamp((int)(_confidence * _calibration.Length), 0, _calibration.Length - 1);
-                if (_calibration[bin] < 0.75f)
+                int bin = Math.Clamp((int)(_confidence * calibration.Length), 0, calibration.Length - 1);
+                if (calibration[bin] < 0.75f)
                 {
                     width = i + 1;
                     break;
@@ -326,7 +333,7 @@ internal sealed partial class Qwen4
     {
         ArgumentOutOfRangeException.ThrowIfGreaterThan(result.Length, VerifyRows);
         Span<int> inputs = stackalloc int[result.Length];
-        int previous = Propose(first, inputs, out int width, true);
+        int previous = Propose(first, inputs, out int width, _calibration);
         proposed = width - 1;
         inputs = inputs[..width];
         ForwardCore(inputs, [], result[..width]);
@@ -340,10 +347,15 @@ internal sealed partial class Qwen4
         return count;
     }
 
-    internal int ProposeSampled(int first, Span<int> inputs, Span<float> logits)
+    internal int ProposeSampled(int first, Span<int> inputs, Span<float> logits, out int width, bool adaptive = true)
     {
-        int previous = Propose(first, inputs, out _);
-        ForwardCore(inputs, logits, [], verifyScores: true);
+        if (logits.Length != inputs.Length * Vocab)
+        {
+            throw new ArgumentException("Expected one target distribution per candidate.", nameof(logits));
+        }
+
+        int previous = Propose(first, inputs, out width, adaptive ? _sampleCalibration : null);
+        ForwardCore(inputs[..width], logits[..(width * Vocab)], [], verifyScores: true);
         return previous;
     }
 

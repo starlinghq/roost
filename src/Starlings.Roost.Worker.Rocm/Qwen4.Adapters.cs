@@ -7,10 +7,11 @@ namespace Starlings.Roost.Worker.Rocm;
 internal sealed partial class Qwen4
 {
     private sealed record Factor(DeviceSpan A, DeviceSpan B, int Rank, float Scale);
-    private readonly List<Dictionary<string, List<Factor>>> _selections = [];
+    private sealed record Selection(Dictionary<string, List<Factor>> Targets, bool[] Unfused);
+    private readonly List<Selection> _selections = [];
     private readonly DeviceSpan[] _indices = new DeviceSpan[Chunk + 1];
     private DeviceSpan _scratch;
-    private Dictionary<string, List<Factor>>? _adapted;
+    private Selection? _adapted;
 
     private void LoadAdapters(AdapterCatalog catalog)
     {
@@ -65,13 +66,25 @@ internal sealed partial class Qwen4
                 }
             }
 
-            _selections.Add(targets);
+            // The joined verifier bypasses Project. Use the ordinary projections
+            // in each adapted half-layer, including shared experts. The output
+            // head already goes through Project for every verified position.
+            bool[] unfused = new bool[80];
+            for (int i = 0; i < 40; ++i)
+            {
+                string layer = $"layers.{i}.";
+                unfused[2 * i] = targets.Keys.Any(k => k.StartsWith(layer + "self_attn.", StringComparison.Ordinal)
+                    || k.StartsWith(layer + "linear_attn.", StringComparison.Ordinal));
+                unfused[(2 * i) + 1] = targets.Keys.Any(k => k.StartsWith(layer + "mlp.", StringComparison.Ordinal));
+            }
+
+            _selections.Add(new(targets, unfused));
         }
     }
 
     private void ApplyAdapter(string name, in Ht4Matrix matrix, DeviceSpan input, DeviceSpan output)
     {
-        if (_adapted is null || !_adapted.TryGetValue(name, out var factors))
+        if (_adapted is null || !_adapted.Targets.TryGetValue(name, out var factors))
         {
             return;
         }
