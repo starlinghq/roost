@@ -6,7 +6,7 @@ The four kernel paths below are **experimental**. ROCm serving and runtime LoRA 
 
 ## Hardware evidence
 
-At commit `515c99f2eec398623dd9cde6ea626a63a69a96e4`, the test used HIPRTC on Linux to compile [four HIP kernels](../../spikes/s12-strix-halo/strix.hip) for `gfx1151`. The test passed Roost's [C1](../../kernels/include/roost_kernels.h) 1.3 parameter structures by value to device functions. The compiler checked structure sizes against the real header. Production still needs native entry points, argument checks, workspace queries, stream handling, manifest validation and error propagation.
+Roost base commit `515c99f2eec398623dd9cde6ea626a63a69a96e4` supplied the header, CpuOps and test definitions. The experiment files for the repeat run are in `451499479ff40cf71679d0b08dd6eb7591f516fc`. The [repeat log](../../spikes/s12-strix-halo/results/gfx1151.txt) records SHA-256 digests of `strix.hip`, `check.py` and both inputs. The test used HIPRTC on Linux to compile [four HIP kernels](../../spikes/s12-strix-halo/strix.hip) for `gfx1151`. The test passed Roost's [C1](../../kernels/include/roost_kernels.h) 1.3 parameter structures by value to device functions. The compiler checked structure sizes against the real header. Production still needs native entry points, argument checks, workspace queries, stream handling, manifest validation and error propagation.
 
 | Operation | Fixture coverage | Output values | Values unequal to CpuOps | Outside either tolerance |
 | --- | --- | ---: | ---: | ---: |
