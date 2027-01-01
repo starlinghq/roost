@@ -1,8 +1,10 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Starlings.Generation.Roost.Tests.Support;
 using Starlings.Roost.Generation;
 using Starlings.Roost.Requests;
+using Starlings.Tokenizers;
 
 namespace Starlings.Generation.Roost.Tests;
 
@@ -89,6 +91,37 @@ public sealed class ToolCallingTests
         Assert.Equal(ChatFinishReason.Stop, response.FinishReason);
         var expected = Qwen35RoostChatTemplate.Instance.Render([RoostChatMessage.User("Hi")], default, enableThinking: true);
         Assert.Equal(PromptTokens(expected), response.Usage!.InputTokenCount);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SpecialThinkDelimitersAreVisibleOnlyToTheReasoningParser(bool thinking)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "tiny-bytelevel-bpe.tokenizer.json");
+        var root = JsonNode.Parse(await File.ReadAllTextAsync(path, Ct))!;
+        var added = root["added_tokens"]!.AsArray();
+        foreach (string marker in new[] { "<think>", "</think>", "<ignore>" })
+        {
+            var entry = added[0]!.DeepClone();
+            entry["id"] = 263 + added.Count;
+            entry["content"] = marker;
+            added.Add(entry);
+        }
+
+        var tokenizer = Tokenizer.FromUtf8Json(JsonSerializer.SerializeToUtf8Bytes(root));
+        int[] tokens = [.. tokenizer.Encode("<think>one<ignore></think>two", false).Ids];
+        Assert.Contains(265, tokens);
+        var limits = TestRig.Limits(Blocks) with { Vocab = tokenizer.GetVocabularySize(true) };
+        await using var client = await TestRig.InProcessAsync(
+            new Script { Tokens = tokens },
+            configure: o => o with { Model = TestRig.Profile(Blocks) with { Tokenizer = tokenizer } },
+            limits: limits);
+        var options = new ChatOptions { AdditionalProperties = new() { [RoostChatClient.EnableThinkingProperty] = thinking } };
+        var response = await client.GetResponseAsync(Ask, options, Ct);
+        Assert.Equal(thinking ? "two" : "onetwo", response.Text);
+        var thoughts = response.Messages.SelectMany(m => m.Contents).OfType<TextReasoningContent>();
+        Assert.Equal(thinking ? "one" : "", string.Concat(thoughts.Select(r => r.Text)));
     }
 
     [Fact]

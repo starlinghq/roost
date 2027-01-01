@@ -18,6 +18,8 @@ internal sealed class RoostOutputParser
         _tools = tools;
     }
 
+    internal bool ParsesThinking => _think is not null;
+
     /// <summary>The parser for a request, or null when its output is plain text (no thinking, no tools).</summary>
     public static RoostOutputParser? Create(bool enableThinking, RoostReasoningFormat reasoning, IReadOnlyList<RoostToolDefinition> tools, RoostToolCallFormat toolFormat)
     {
