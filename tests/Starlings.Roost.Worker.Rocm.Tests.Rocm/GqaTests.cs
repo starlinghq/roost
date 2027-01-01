@@ -27,7 +27,10 @@ internal static class GqaTests
         var v = Input(Capacity * 512);
         var result = gpu.Allocate(4096 * Rows, DType.F32);
         var ids = gpu.Allocate(513 * Rows, DType.I32);
-        foreach (var (position, rows) in new[] { (0, 1), (14, 3), (30, 7), (64, 4), (256, 1), (512, 4), (1024, 4), (0, 512), (1539, 512), (2039, 64), (12512, 512), (4097, 4), (12000, 1) })
+        var dots = gpu.Allocate(16 * 2080 * Qwen4.VerifyRows, DType.F32);
+        var dotKernel = gpu.Lookup("attention_dots");
+        var valueKernel = gpu.Lookup("attention_values");
+        foreach (var (position, rows) in new[] { (0, 1), (14, 3), (30, 7), (64, 4), (256, 1), (512, 4), (1024, 4), (0, 512), (1539, 512), (2039, 64), (2048, 7), (2051, 3), (2054, 1), (12512, 512), (4097, 4), (12000, 1) })
         {
             int[] selected = new int[513 * rows];
             for (int r = 0; r < rows; ++r)
@@ -43,26 +46,42 @@ internal static class GqaTests
             gpu.Upload<int>(ids, selected);
             var step = new Qwen4.Step
             {
-                A = q.Address, B = k.Address, C = v.Address, D = result.Address, E = ids.Address, X = position, T = rows,
+                A = q.Address, B = k.Address, C = v.Address, D = result.Address, E = ids.Address, F = dots.Address, X = position, T = rows,
             };
             var reference = new float[4096 * rows];
             var y = new float[reference.Length];
-            foreach (int heads in new[] { 1, 2 })
+            foreach (string name in new[] { "attention", "attention2", "attention_values" })
             {
-                var function = gpu.Lookup(heads == 1 ? "attention" : $"attention{heads}");
-                void Launch() => gpu.Enqueue(function, (uint)(16 / heads), (uint)rows, step);
+                bool split = name == "attention_values";
+                if (split && rows > Qwen4.VerifyRows)
+                {
+                    continue;
+                }
+
+                var function = split ? valueKernel : gpu.Lookup(name);
+                uint blocks = (uint)((Math.Min(2051, position + rows) + 7) / 8) * 8;
+                void Launch()
+                {
+                    if (split)
+                    {
+                        gpu.Enqueue(dotKernel, blocks, (uint)rows, step);
+                    }
+
+                    gpu.Enqueue(function, name == "attention2" ? 8u : 16u, (uint)rows, step);
+                }
+
                 Array.Fill(y, float.NaN);
                 gpu.Upload<float>(result, y);
                 Launch();
                 gpu.Download<float>(result, y);
-                if (heads == 1)
+                if (name == "attention")
                 {
                     y.CopyTo(reference, 0);
                 }
 
                 if (!Array.TrueForAll(y, float.IsFinite) || !reference.AsSpan().SequenceEqual(y))
                 {
-                    throw new InvalidDataException($"Attention mismatch at {position}, {rows}, {heads}.");
+                    throw new InvalidDataException($"Attention mismatch at {position}, {rows}, {name}.");
                 }
 
                 int repeat = rows < 64 ? 60 : 4;
@@ -73,7 +92,7 @@ internal static class GqaTests
                 }
 
                 gpu.Download<float>(result, y.AsSpan(0, 1));
-                Console.WriteLine($"{position}/{rows} H{heads}: {clock.Elapsed.TotalMicroseconds / repeat:F2}");
+                Console.WriteLine($"{position}/{rows} {name}: {clock.Elapsed.TotalMicroseconds / repeat:F2}");
             }
         }
     }
