@@ -8,7 +8,7 @@ The device operations enqueue asynchronously. The current host upload and downlo
 
 ## Hardware test
 
-Use .NET 10.0.403 with the repository's pinned dependencies. On a single gfx1151 host with ROCm libraries on the loader path, run these commands from the root of the checkout. The tests stay outside the CPU solution.
+Use .NET 10.0.403 with the repository's pinned dependencies. On a single gfx1151 host with ROCm libraries on the loader path, run these commands from the root of the checkout. The solution builds the managed library without loading HIP. The hardware harness stays outside the CPU solution.
 
 ```bash
 t=tests/Starlings.Roost.Worker.Rocm.Tests.Rocm
