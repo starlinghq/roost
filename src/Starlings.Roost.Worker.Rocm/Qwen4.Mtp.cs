@@ -17,7 +17,7 @@ internal sealed partial class Qwen4
         _ => Vocab,
     };
     private bool _speculate, _drafting, _verifying;
-    private int _stateSlot;
+    private int _traceBank, _acceptedUpdates;
     private float[] _calibration = [];
     private float _confidence;
     private DeviceSpan _draftResidual, _carry, _tokens, _best, _ids, _winner;
@@ -284,14 +284,14 @@ internal sealed partial class Qwen4
     }
 
     // Convolution and index rings survive an unaccepted suffix. Rewind
-    // DeltaNet by selecting the saved state after the last accepted input.
+    // DeltaNet by replaying only the accepted rank-one updates next time.
     internal void Accept(ReadOnlySpan<int> inputs, int count, int previous)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(count, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(count, inputs.Length);
         int start = _position - inputs.Length;
         _position = start + count;
-        _stateSlot = count - 1;
+        _acceptedUpdates = count - 1;
         _previous = count == 1 ? previous : inputs[count - 2];
         _last = inputs[count - 1];
         Prime(inputs[..count], false, start);

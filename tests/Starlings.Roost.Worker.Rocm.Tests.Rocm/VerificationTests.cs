@@ -28,6 +28,14 @@ internal static class VerificationTests
             model.Accept(window, take, previous);
         }
 
+        // The last window accepted all seven rows. A subsequent ordinary
+        // step must also consume the pending corrections, exactly once.
+        model.DisableDrafting();
+        model.Forward(first, single);
+        replay.Add((first, single.ToArray()));
+        model.Forward(198, single);
+        replay.Add((198, single.ToArray()));
+
         model.Reset();
         model.Forward(prompt, single);
         foreach (var (token, values) in replay)
