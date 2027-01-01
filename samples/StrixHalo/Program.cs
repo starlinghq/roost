@@ -1,0 +1,71 @@
+using System.Collections.Immutable;
+using System.Globalization;
+using Starlings.Generation.Roost;
+using Starlings.Roost.Abi;
+using Starlings.Roost.Generation;
+using Starlings.Roost.Server;
+using Starlings.Roost.State;
+using Starlings.Roost.Strix;
+using Starlings.Roost.WorkerHost;
+using Starlings.Tokenizers;
+
+if (args.Length != 3 || !int.TryParse(args[2], CultureInfo.InvariantCulture, out int port) || port is < 1 or > 65535)
+{
+    Console.Error.WriteLine("Usage: StrixHalo MODEL_DIRECTORY WORKER_EXECUTABLE PORT");
+    return 2;
+}
+
+string directory = Path.GetFullPath(args[0]);
+string worker = Path.GetFullPath(args[1]);
+string tokenizer = Path.Combine(directory, Qwen4Assets.Tokenizer);
+if (!Qwen4Assets.Matches(tokenizer, Qwen4Assets.TokenizerHash))
+{
+    throw new InvalidDataException("Tokenizer digest mismatch.");
+}
+
+const int StateFloats = (30 * ((32 * 128 * 128) + (3 * 8192))) + (9 * 8192);
+var profile = new RoostModelProfile
+{
+    ModelId = Qwen4Assets.Name,
+    Tokenizer = Tokenizer.FromFile(tokenizer),
+    ChatTemplate = new Qwen4TextTemplate(),
+    ReasoningFormat = RoostReasoningFormat.ThinkTags,
+    ToolCallFormat = RoostToolCallFormat.None,
+    StopTokenIds = [248046, 248044],
+    AttentionBlocks = Qwen4Assets.Blocks,
+    MaxKvBlocksPerStep = Qwen4Assets.Blocks,
+    MaxTokensPerStep = Qwen4Assets.TokensPerStep,
+    RecurrentSlots = 1,
+    MaxSequencesPerStep = 1,
+    ManifestDigest = Qwen4Assets.Digest(worker + ".dll"),
+    WeightsDigest = ImmutableArray.Create(Convert.FromHexString(Qwen4Assets.ModelHash)),
+    StateGroups =
+    [
+        new StateGroupDescriptor
+        {
+            Name = "attention", Index = 0, Kind = StateGroupKind.Full,
+            Layers = [.. Enumerable.Range(0, 10).Select(i => new LayerKvShape((i * 4) + 3, 2, 256))],
+            BlockSize = Qwen4Assets.BlockSize, DType = DType.F32,
+            BytesPerBlock = 10L * 2 * 512 * sizeof(float) * Qwen4Assets.BlockSize,
+        },
+        new StateGroupDescriptor
+        {
+            Name = "linear", Index = 1, Kind = StateGroupKind.Recurrent, Layers = [],
+            BlockSize = 1, DType = DType.F32, RecurrentStateShape = [StateFloats],
+            BytesPerBlock = StateFloats * sizeof(float),
+        },
+    ],
+};
+var options = new RoostChatClientOptions
+{
+    Model = profile,
+    Worker = new RoostWorkerOptions
+    {
+        Command = new WorkerCommand { FileName = worker, Arguments = [directory] },
+        Sampler = RoostSampler.Cpu,
+    },
+};
+await using var client = await RoostChatClient.StartAsync(options).ConfigureAwait(false);
+await using var app = RoostServer.Create(client, new RoostServerOptions { Port = port });
+await app.RunAsync().ConfigureAwait(false);
+return 0;

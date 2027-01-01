@@ -1,0 +1,27 @@
+using System.Collections.Immutable;
+using System.Security.Cryptography;
+
+namespace Starlings.Roost.Strix;
+
+// One immutable profile. The host checks the tokenizer and the worker checks both weight files.
+internal static class Qwen4Assets
+{
+    internal const string Name = "qwen4-35b-a3b-abliterated";
+    internal const string Model = Name + ".hgn";
+    internal const string Table = Name + "-ngram.hgn";
+    internal const string Tokenizer = "tokenizer/tokenizer.json";
+    internal const string ModelHash = "b1316f17e622439b1f1e004296c69e53b026055f1816e80210478f66ac39f49e";
+    internal const string TableHash = "d9e6c9e3bd94bdba3be9e8e03bb2f45377a6e31ee74760b0e98b54bcdc2d6fd4";
+    internal const string TokenizerHash = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e";
+    internal const int Blocks = 128;
+    internal const int BlockSize = 16;
+    internal const int TokensPerStep = 32;
+
+    internal static ImmutableArray<byte> Digest(string path)
+    {
+        using var stream = File.OpenRead(path);
+        return ImmutableArray.Create(SHA256.HashData(stream));
+    }
+
+    internal static bool Matches(string path, string digest) => Digest(path).AsSpan().SequenceEqual(Convert.FromHexString(digest));
+}
