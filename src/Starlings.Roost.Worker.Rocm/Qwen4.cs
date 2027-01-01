@@ -271,26 +271,20 @@ internal sealed partial class Qwen4 : IDisposable
         _gpu.Project(matrix, input, output, _rotated, _partial, split, experts ? _expertIds : default, experts ? 8 : 1);
     }
 
-    private void Linear(string name, DeviceSpan input, DeviceSpan output, int k, int n, int type, int act = 0)
-        => Run("linear", (n + 7) / 8, input, _weights[name], output, x: k, y: n, z: type, t: act);
-
     private void Mix(string p, bool inject = true)
     {
         Run("grouped_norm", 4, _residual, _weights[p + "hc_norm.weight"], _normalized, x: 2048);
-        Linear(p + "input_mix_weight_down.weight", _normalized, _low, 8192, 256, 7, 1);
-        Linear(p + "input_mix_weight_up.weight", _low, _gate, 256, 8192, 7);
+        Run("mix_down", inject ? 33 : 32, _normalized, _weights[p + "input_mix_weight_down.weight"], _low,
+            inject ? _weights[p + "block_inject_weight.weight"] : default, _inject);
+        Run("mix_up", 1024, _low, _weights[p + "input_mix_weight_up.weight"], _gate);
         Run("mix_streams", 8, _normalized, _gate, _mixed);
-        if (inject)
-        {
-            Linear(p + "block_inject_weight.weight", _normalized, _inject, 8192, 4, 7, 2);
-        }
     }
 
     private void Ple()
     {
         const string P = "layers.1.ple.";
-        Linear(P + "key_proj.weight", _tableRow, _qkv, 2048, 8192, 0);
-        Linear(P + "value_proj.weight", _tableRow, _result, 2048, 2048, 0);
+        Run("linear", 1024, _tableRow, _weights[P + "key_proj.weight"], _qkv, y: 8192);
+        Run("linear", 256, _tableRow, _weights[P + "value_proj.weight"], _result, y: 2048);
         Run("grouped_norm", 4, _qkv, _weights[P + "norm_key.weight"], _normalized, x: 2048);
         Run("grouped_norm", 4, _residual, _weights[P + "norm_query.weight"], _gate, x: 2048);
         Run("ple_gate", 4, _normalized, _gate, _result, _qkv);
@@ -302,8 +296,7 @@ internal sealed partial class Qwen4 : IDisposable
     {
         Project(p + "in_proj_qkv", _mixed, _qkv);
         Project(p + "in_proj_z", _mixed, _z);
-        Linear(p + "in_proj_a.weight", _mixed, _a, 2048, 32, 5);
-        Linear(p + "in_proj_b.weight", _mixed, _b, 2048, 32, 5);
+        Run("small", 8, _mixed, _weights[p + "in_proj_a.weight"], _a, _weights[p + "in_proj_b.weight"], _b);
         Run("conv", 32, _qkv, _weights[p + "conv1d.weight"], _history[i], _gate, x: _position, y: 1);
         Run("delta_prepare", 32, _gate, _a, _b, _weights[p + "dt_bias"], _weights[p + "A_log"]);
         Run("delta_update", 512, _gate, _a, _b, _state[i], _values, x: _position);
@@ -324,7 +317,7 @@ internal sealed partial class Qwen4 : IDisposable
 
     private void FeedForward(string p)
     {
-        Linear(p + "gate.weight", _mixed, _expertGates, 2048, 256, 0);
+        Run("linear", 32, _mixed, _weights[p + "gate.weight"], _expertGates, y: 256);
         Run("route", 1, _expertGates, _expertIds, _expertWeights);
         Project(p + "experts.gate_up_proj", _mixed, _gateUp);
         Run("gate_up", 16, _gateUp, _active);
@@ -333,7 +326,7 @@ internal sealed partial class Qwen4 : IDisposable
         Project(p + "shared_expert.up_proj", _mixed, _sharedUp);
         Run("gate_up", 2, _sharedGate, _sharedUp, _shared);
         Project(p + "shared_expert.down_proj", _shared, _sharedOut);
-        Linear(p + "shared_expert_gate.weight", _mixed, _sharedWeight, 2048, 1, 5);
+        Run("small", 1, _mixed, _weights[p + "shared_expert_gate.weight"], _sharedWeight);
         Run("combine_experts", 8, _expertOut, _expertWeights, _sharedOut, _sharedWeight, _result);
     }
 

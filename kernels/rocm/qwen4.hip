@@ -40,36 +40,65 @@ extern "C" __global__ void embed(Step p) {
     for (unsigned s = 0; s < 4; ++s) p.b[s*2048 + j] = v;
 }
 
-// One wave per output. Storage 7 stores quantized bytes followed by a scale and offset per 64.
-template<unsigned Kind>
-__device__ inline void linear_row(Step p) {
-    unsigned row = blockIdx.x*8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (row >= p.y) return;
+// Two contiguous projections of the same normalized input. Keep the 32-lane
+// accumulation order while distributing even the four injection rows.
+template<unsigned Width>
+__device__ inline float affine(const float* x, const float* packed, unsigned row) {
+    const unsigned lane = threadIdx.x & 31;
+    const unsigned char* w = reinterpret_cast<const unsigned char*>(packed) + row*(Width + Width/16);
+    const _Float16* dm = reinterpret_cast<const _Float16*>(w + Width);
     float sum = 0.f;
-    if constexpr (Kind == 7) {
-        const unsigned char* w = reinterpret_cast<const unsigned char*>(p.b) + row*(p.x + p.x/16);
-        const _Float16* dm = reinterpret_cast<const _Float16*>(w + p.x);
-        for (unsigned start = 0; start < p.x; start += 64) {
-            unsigned j = start + 2*lane;
-            float m = dm[start/32 + 1], d = dm[start/32];
-            sum = fmaf(p.a[j], fmaf(float(w[j]), d, m), sum);
-            sum = fmaf(p.a[j+1], fmaf(float(w[j+1]), d, m), sum);
-        }
-    } else {
-        for (unsigned j = lane; j < p.x; j += 32) {
-            unsigned i = row*p.x + j;
-            float weight = Kind == 5 ? q4c(p.b, i, p.x*p.y) : bf(p.b, i);
-            sum = fmaf(p.a[j], weight, sum);
-        }
+    #pragma unroll 8
+    for (unsigned start = 0; start < Width; start += 64) {
+        unsigned j = start + 2*lane;
+        float m = dm[start/32 + 1], d = dm[start/32];
+        sum = fmaf(x[j], fmaf(float(w[j]), d, m), sum);
+        sum = fmaf(x[j+1], fmaf(float(w[j+1]), d, m), sum);
     }
-    sum = wave_sum(sum);
-    if (!lane) p.c[row] = p.t == 1 ? silu(sum * 0.25f) : p.t == 2 ? sum * 0.25f : sum;
+    return wave_sum(sum);
+}
+
+extern "C" __global__ void mix_down(Step p) {
+    unsigned row = ix() >> 5;
+    bool extra = row >= 256;
+    if (extra && (!p.d || row >= 260)) return;
+    float sum = affine<8192>(p.a, extra ? p.d : p.b, extra ? row - 256 : row);
+    if (!(threadIdx.x & 31)) {
+        if (extra) p.e[row-256] = sum * 0.25f;
+        else p.c[row] = silu(sum * 0.25f);
+    }
+}
+
+extern "C" __global__ void mix_up(Step p) {
+    unsigned row = ix() >> 5;
+    float sum = affine<256>(p.a, p.b, row);
+    if (!(threadIdx.x & 31)) p.c[row] = sum;
 }
 
 extern "C" __global__ void linear(Step p) {
-    if (p.z == 7) linear_row<7>(p);
-    else if (p.z == 5) linear_row<5>(p);
-    else linear_row<0>(p);
+    unsigned row = ix() >> 5, lane = threadIdx.x & 31;
+    if (row >= p.y) return;
+    float sum = 0.f;
+    #pragma unroll 8
+    for (unsigned j = lane; j < 2048; j += 32) {
+        sum = fmaf(p.a[j], bf(p.b, row*2048 + j), sum);
+    }
+    sum = wave_sum(sum);
+    if (!lane) p.c[row] = sum;
+}
+
+extern "C" __global__ void small(Step p) {
+    unsigned row = ix() >> 5, lane = threadIdx.x & 31;
+    if (row >= (p.d ? 64u : 1u)) return;
+    const float* packed = row >= 32 ? p.d : p.b;
+    float sum = 0.f;
+    #pragma unroll 16
+    for (unsigned j = lane; j < 2048; j += 32) {
+        float w = q4c(packed, (row & 31)*2048 + j, p.d ? 65536 : 2048);
+        sum = fmaf(p.a[j], w, sum);
+    }
+    sum = wave_sum(sum);
+    if (!lane) (row >= 32 ? p.e : p.c)[row & 31] = sum;
 }
 
 // Groups are the four residual streams, the attention heads or the GDN value heads.
