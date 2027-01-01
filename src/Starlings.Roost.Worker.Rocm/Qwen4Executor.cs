@@ -8,17 +8,18 @@ using Starlings.Roost.WorkerHost;
 namespace Starlings.Roost.Worker.Rocm;
 
 // A single active sequence with contiguous KV. A second sequence must start from position zero.
-internal sealed class Qwen4Executor(string directory) : IStepExecutor
+internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : IStepExecutor
 {
-    private static readonly PlanLimits Limits = new(Qwen4Assets.TokensPerStep, 1, Qwen4Assets.Blocks, 1,
-        Qwen4.Vocab, Qwen4Assets.BlockSize, Qwen4Assets.Blocks, 1, 0, 2, Sampling: true);
+    private readonly PlanLimits _limits = new(Qwen4Assets.TokensPerStep, 1, Qwen4Assets.Blocks, 1,
+        Qwen4.Vocab, Qwen4Assets.BlockSize, Qwen4Assets.Blocks, 1, 0, 2, Sampling: true) { ResidentLoraSlots = catalog.Models.Count };
     private readonly float[] _logits = new float[Qwen4.Vocab];
     private readonly HostSampler _sampler = new(Qwen4.Vocab, 1);
     private Qwen4? _model;
     private ulong _handle;
+    private int _slot = -1;
 
     public WorkerIdentity Identity => new(KernelAbi.Version,
-        Qwen4Assets.Digest(typeof(Qwen4Executor).Assembly.Location),
+        catalog.Manifest,
         ImmutableArray.Create(Convert.FromHexString(Qwen4Assets.ModelHash)));
 
     public unsafe HandshakeReject OpenDevice(int deviceOrdinal, Span<byte> deviceUuid)
@@ -48,7 +49,7 @@ internal sealed class Qwen4Executor(string directory) : IStepExecutor
             return HandshakeReject.WeightsDigest;
         }
 
-        _model = new Qwen4(weights, table);
+        _model = new Qwen4(weights, table, catalog);
         return HandshakeReject.None;
     }
 
@@ -58,7 +59,7 @@ internal sealed class Qwen4Executor(string directory) : IStepExecutor
         ParsedPlan step;
         try
         {
-            step = StepPlanReader.Parse(plan, Limits);
+            step = StepPlanReader.Parse(plan, _limits);
         }
         catch (PlanRejectedException e)
         {
@@ -73,11 +74,12 @@ internal sealed class Qwen4Executor(string directory) : IStepExecutor
         var sequence = step.Sequences[0];
         if (sequence.PositionOffset == 0)
         {
-            model.Reset();
+            model.Reset(sequence.LoraSlot);
+            _slot = sequence.LoraSlot;
             _handle = sequence.Handle;
         }
 
-        if (_handle != sequence.Handle || sequence.PositionOffset != model.Position || sequence.KvLength > Qwen4.Capacity)
+        if (_slot != sequence.LoraSlot || _handle != sequence.Handle || sequence.PositionOffset != model.Position || sequence.KvLength > Qwen4.Capacity)
         {
             return StepOutcome.Recoverable((int)PlanRejection.OutOfRange);
         }

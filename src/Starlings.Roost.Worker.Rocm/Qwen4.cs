@@ -40,7 +40,7 @@ internal sealed partial class Qwen4 : IDisposable
 
     private DeviceSpan Alloc(int size) => _gpu.Allocate(checked((ulong)size), DType.F32);
 
-    internal Qwen4(string checkpoint, string table)
+    internal Qwen4(string checkpoint, string table, Strix.AdapterCatalog? catalog = null)
     {
         using var file = new HgnFile(checkpoint);
         _table = new HgnFile(table);
@@ -83,6 +83,10 @@ internal sealed partial class Qwen4 : IDisposable
                 _sizes = Numbers(file, Ngrams + "ngram_heads_vocab_sizes", 16);
                 InitTable();
                 LoadWeights(file);
+                if (catalog is not null)
+                {
+                    LoadAdapters(catalog);
+                }
             }
             catch
             {
@@ -269,6 +273,7 @@ internal sealed partial class Qwen4 : IDisposable
         bool experts = matrix.Experts > 1;
         int split = matrix.N == Vocab ? 1 : matrix.K <= 512 ? 4 : 8;
         _gpu.Project(matrix, input, output, _rotated, _partial, split, experts ? _expertIds : default, experts ? 8 : 1);
+        ApplyAdapter(name, matrix, input, output);
     }
 
     private void Mix(string p, bool inject = true)
@@ -330,8 +335,14 @@ internal sealed partial class Qwen4 : IDisposable
         Run("combine_experts", 8, _expertOut, _expertWeights, _sharedOut, _sharedWeight, _result);
     }
 
-    internal void Reset()
+    internal void Reset(int slot = -1)
     {
+        if (slot < -1 || slot >= _selections.Count)
+        {
+            throw new ArgumentOutOfRangeException(nameof(slot));
+        }
+
+        _adapted = slot == -1 ? null : _selections[slot];
         _position = 0;
         _previous = _last = Eos;
     }

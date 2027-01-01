@@ -7,6 +7,12 @@ internal static class Program
 {
     private static void Main(string[] args)
     {
+        if (args is ["--peft"])
+        {
+            AdapterTests.Run();
+            return;
+        }
+
         if (args is ["--verify", var path])
         {
             using var file = new HgnFile(path);

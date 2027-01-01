@@ -4,7 +4,7 @@ This experimental Linux worker library implements the C3 LoRA A and B projection
 
 The calling worker owns a single thread and stream. It uploads a contiguous stack of A matrices shaped `[adapters, rank, K]` and B matrices shaped `[adapters, N, rank]`. Every row selects an adapter index or -1. The host checks indices and buffer capacities before dispatch. A raw upload invalidates a selection. The GPU computes the scaled A projection and accumulates the B projection into existing output. Unadapted rows get zero scratch and no output write. All adapters in a stack use one rank and data type. The shrink call supplies a common scale. Distinct factors can be folded into individual A matrices before upload.
 
-The device operations enqueue asynchronously. The current host upload and download helpers synchronize at each transfer. Device memory is session-owned. See [Qwen4](QWEN4.md) for the separate experimental model path. It does not yet consume these LoRA projections. General ROCm serving remains unsupported.
+The device operations enqueue asynchronously. The current host upload and download helpers synchronize at each transfer. Device memory is session-owned. See [Qwen4](QWEN4.md) for the separate experimental model path. The [Strix sample](../../samples/StrixHalo/README.md) loads PEFT adapters at startup. General ROCm serving remains unsupported.
 
 ## Hardware test
 
