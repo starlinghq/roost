@@ -55,6 +55,8 @@ internal sealed unsafe partial class HipSession : IDisposable
             _htDense7 = Lookup("ht4_dense7");
             _htOut = Lookup("ht4_output");
             _htActivate = Lookup("ht4_activate");
+            _deltaInputs = Lookup("delta_inputs");
+            _deltaRotate = Lookup("delta_rotate");
             _htShared = Lookup("ht4_shared");
             _routeScale = Lookup("route_scale");
             _bundle = Lookup("bundle");
