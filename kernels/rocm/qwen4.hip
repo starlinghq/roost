@@ -254,7 +254,7 @@ extern "C" __global__ void attention_prepare(Step p) {
     p.a += blockIdx.y * 8192;
     p.b += blockIdx.y * 512;
     p.c += blockIdx.y * 512;
-    unsigned head = blockIdx.x, i = threadIdx.x;
+    unsigned head = blockIdx.x + p.y, i = threadIdx.x;
     bool query = head < 16;
     float* src = query ? p.a + 512*head : p.b + 256*(head-16);
     const float* gamma = query ? p.d : p.e;
@@ -293,7 +293,7 @@ extern "C" __global__ void last_row(Step p) {
 extern "C" __global__ void index_prepare(Step p) {
     p.x += blockIdx.y;
     p.a += blockIdx.y * 640;
-    unsigned head = blockIdx.x, i = threadIdx.x;
+    unsigned head = blockIdx.x + p.y, i = threadIdx.x;
     __shared__ float s[8], data[128];
     float v = i < 128 ? p.a[128*head+i] : 0.f;
     unsigned pos = p.x;
@@ -495,6 +495,20 @@ extern "C" __global__ void route(Step p) {
         }
         for (int i=0; i<8; ++i) p.c[i] /= denom;
     }
+}
+
+// Group equal expert IDs among 32 routes without reordering the reduction.
+extern "C" __global__ void bundle(Step p) {
+    unsigned i = threadIdx.x, lane = i & 31;
+    bool valid = i < 8*p.t;
+    unsigned expert = valid ? reinterpret_cast<const unsigned*>(p.a)[i] : 0;
+    unsigned mask = unsigned(__ballot(valid));
+    #pragma unroll
+    for (unsigned bit=1; bit<256; bit*=2) {
+        unsigned ones = unsigned(__ballot(expert & bit));
+        mask &= (expert & bit) ? ones : ~ones;
+    }
+    if (valid) reinterpret_cast<unsigned*>(p.b)[i] = __builtin_ctz(mask)==lane ? mask : 0;
 }
 
 extern "C" __global__ void gate_up(Step p) {

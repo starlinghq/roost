@@ -110,8 +110,9 @@ struct Ht4Params {
     float* partial;
     float* output;
     unsigned k, n, splits, gate_up, count, active;
+    const unsigned* groups;
 };
-static_assert(sizeof(Ht4Params) == 88);
+static_assert(sizeof(Ht4Params) == 96);
 
 __device__ inline void butterfly(float& lo, float& hi) {
     float x = lo;
@@ -237,6 +238,68 @@ extern "C" __global__ void ht4_dense4(Ht4Params p) {
             Index offset = (Index(row+r)*p.splits + blockIdx.y)*p.n;
             p.partial[offset + blockIdx.x*128 + wave*16 + lane] = dot;
         }
+    }
+}
+
+// Reuse a packed expert tile for matching routes across a four-token window.
+template<bool Gate, unsigned Rows>
+__device__ inline void ht4_group(Ht4Params p, unsigned mask) {
+    unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    unsigned expert = unsigned(p.experts[blockIdx.z]);
+    if (expert >= p.count) return;
+    unsigned tiles = p.k / 16, band = blockIdx.x;
+    unsigned pitch = Gate ? 16 : 8;
+    unsigned within = wave + (Gate && band >= 4 ? 8 : 0);
+    const unsigned* w = p.packed + Index(expert)*p.n*(p.k / 8)
+        + Index(Gate ? band%4 : band)*pitch*tiles*32 + within*32 + lane;
+    unsigned ids[Rows], input[Rows];
+    #pragma unroll
+    for (unsigned r=0; r<Rows; ++r) {
+        ids[r] = mask ? (blockIdx.z & ~31u) + __builtin_ctz(mask) : blockIdx.z;
+        mask &= mask-1;
+        if (ids[r] >= gridDim.z) return;
+        input[r] = (Gate ? ids[r]/8 : ids[r])*p.k + (lane >= 16 ? 8 : 0);
+    }
+    float lo[Rows] = {}, hi[Rows] = {};
+    for (unsigned t = blockIdx.y; t < tiles; t += p.splits) {
+        unsigned word = w[t*pitch*32];
+        unsigned previous = __shfl(word,(lane+31)&31,32);
+        Index stream = (Index(previous)<<32)|word;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; j += 2) {
+            float a = pk16(unsigned(stream >> (28-4*j)));
+            float b = pk16(unsigned(stream >> (24-4*j)));
+            #pragma unroll
+            for (unsigned r=0; r<Rows; ++r) {
+                unsigned i = input[r] + t*16 + j;
+                lo[r] = fmaf(a, p.rotated[i], lo[r]);
+                hi[r] = fmaf(b, p.rotated[i+1], hi[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned r=0; r<Rows; ++r) {
+        float dot = lo[r]+hi[r];
+        dot += __shfl_xor(dot,16,32);
+        if (lane<16 && (!r || ids[r]!=blockIdx.z)) {
+            Index off = (Index(ids[r])*p.splits + blockIdx.y)*p.n;
+            p.partial[off + band*128 + wave*16 + lane] = dot;
+        }
+    }
+}
+
+extern "C" __global__ void ht4_grouped(Ht4Params p) {
+    unsigned mask = p.groups[blockIdx.z];
+    if (!mask) return;
+    unsigned n = __builtin_popcount(mask);
+    if (p.gate_up) {
+        if (n==1) ht4_part<true>(p);
+        else if (n==2) ht4_group<true,2>(p,mask);
+        else ht4_group<true,4>(p,mask);
+    } else {
+        if (n==1) ht4_part<false>(p);
+        else if (n==2) ht4_group<false,2>(p,mask);
+        else ht4_group<false,4>(p,mask);
     }
 }
 

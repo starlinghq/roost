@@ -10,6 +10,7 @@ internal sealed unsafe partial class HipSession
 {
     private readonly nint _htIn;
     private readonly nint _htDot;
+    private readonly nint _htGrouped;
     private readonly nint _htOut;
     private readonly nint _htDense4;
 
@@ -18,6 +19,7 @@ internal sealed unsafe partial class HipSession
     {
         internal nint Input, Packed, Left, Right, Experts, Rotated, Partial, Output;
         internal int K, N, Splits, GateUp, Count, Active;
+        internal nint Groups;
     }
 
     private DeviceSpan PutBytes(byte[] bytes)
@@ -55,7 +57,7 @@ internal sealed unsafe partial class HipSession
     // One dense vector or one group of active experts. A gate/up stack shares the input vector.
     // Other stacks read one input row per selected expert. Scratch is supplied by the caller.
     internal void Project(in Ht4Matrix matrix, DeviceSpan input, DeviceSpan output, DeviceSpan rotated,
-        DeviceSpan partial, int splits, DeviceSpan selected = default, int active = 1, int rows = 1)
+        DeviceSpan partial, int splits, DeviceSpan selected = default, int active = 1, int rows = 1, DeviceSpan groups = default)
     {
         CheckOwner();
         int k = matrix.K, n = matrix.N, count = matrix.Experts;
@@ -89,11 +91,20 @@ internal sealed unsafe partial class HipSession
             throw new ArgumentException("Overlapping HT4 scratch and live buffers.");
         }
 
+        if (groups.Address != 0)
+        {
+            Need(groups, DType.I32, (ulong)(rows * active));
+            if (count != 256 || active != 8)
+            {
+                throw new ArgumentException("Expected Qwen4 top eight routing.");
+            }
+        }
+
         var p = new Ht4Params
         {
             Input = input.Address, Packed = matrix.Packed.Address, Left = matrix.Left.Address, Right = matrix.Right.Address,
             Experts = selected.Address, Rotated = rotated.Address, Partial = partial.Address, Output = output.Address,
-            K = k, N = n, Splits = splits, GateUp = matrix.GateUp ? 1 : 0, Count = count, Active = active,
+            K = k, N = n, Splits = splits, GateUp = matrix.GateUp ? 1 : 0, Count = count, Active = active, Groups = groups.Address,
         };
         Enqueue(_htIn, (uint)(k + 1023L) / 1024, (uint)(matrix.GateUp ? 1 : active) * (uint)rows, p);
         if (count == 1 && rows % 4 == 0)
@@ -102,7 +113,7 @@ internal sealed unsafe partial class HipSession
         }
         else
         {
-            Enqueue(_htDot, (uint)n / 128, (uint)splits, p, (uint)(active * rows));
+            Enqueue(groups.Address != 0 ? _htGrouped : _htDot, (uint)n / 128, (uint)splits, p, (uint)(active * rows));
         }
 
         Enqueue(_htOut, (uint)(n + 1023L) / 1024, (uint)(active * rows), p);

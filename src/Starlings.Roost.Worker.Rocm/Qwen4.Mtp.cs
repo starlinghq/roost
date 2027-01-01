@@ -149,7 +149,7 @@ internal sealed partial class Qwen4
                 _weights["mtp.fc_embedding.weight"], _residual, _result);
             Run("mtp_add", 32, _residual, _result);
             Mix(DraftLayer + "attn_hyper_connection.");
-            Attention(DraftLayer + "self_attn.", 40);
+            Attention(DraftLayer + "self_attn.", 40, cacheOnly: !score);
             if (!score)
             {
                 return -1;

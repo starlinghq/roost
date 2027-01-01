@@ -1,17 +1,9 @@
-using System.Runtime.InteropServices;
 using Starlings.Roost.Abi;
 
 namespace Starlings.Roost.Worker.Rocm.Tests;
 
 internal static class IndexTests
 {
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Step
-    {
-        internal nint A, B, C, D, E, F, G, H, I, J;
-        internal int X, Y, Z, T;
-    }
-
     internal static void Run(HipSession gpu)
     {
         nint select = gpu.Lookup("index_select");
@@ -33,7 +25,7 @@ internal static class IndexTests
                     _ => rng.NextSingle() * 100f,
                 })];
                 gpu.Upload<float>(scores, values);
-                gpu.Enqueue(select, 1, 1, new Step { A = scores.Address, B = chosen.Address, X = count });
+                gpu.Enqueue(select, 1, 1, new Qwen4.Step { A = scores.Address, B = chosen.Address, X = count });
                 gpu.Download<int>(chosen, ids);
                 var expected = Enumerable.Range(0, count).OrderByDescending(i => values[i]).Take(512).Order().Append(count);
                 if (!ids.SequenceEqual(expected))
