@@ -194,6 +194,26 @@ extern "C" __global__ void grouped_norm(Step p) {
     }
 }
 
+// Merge the residual update and the following four normalizations.
+extern "C" __global__ void inject_norm(Step p) {
+    unsigned lane = threadIdx.x, row = blockIdx.y, base = blockIdx.x * 2048;
+    unsigned off = row * 8192 + base + lane;
+    float scale = 2.f * sigmoid(p.b[row * 4 + blockIdx.x]);
+    float ss = 0.f, vals[8];
+    __shared__ float s[8];
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+        float v = p.a[off+j*256] + scale * p.c[row*2048 + lane + j*256];
+        vals[j] = v;
+        ss += v*v;
+        p.a[off+j*256] = v;
+    }
+    float inv = rsqrtf(block_sum(ss,s) / 2048.f + 1e-6f);
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j)
+        p.e[off+j*256] = vals[j] * inv * (bf(p.d,base + lane + j*256) + 1.f);
+}
+
 extern "C" __global__ void mix_streams(Step p) {
     p.a += blockIdx.y * 8192;
     p.b += blockIdx.y * 8192;
@@ -542,41 +562,48 @@ extern "C" __global__ void attention2(Step p) { grouped_attention<2>(p); }
 extern "C" __global__ void attention(Step p) { grouped_attention<1>(p); }
 
 // Deterministic top eight, lower expert ID breaking equal logits.
+// Keep eight candidates per lane. One wave per input, ties go to lower IDs.
 extern "C" __global__ void route(Step p) {
-    p.a += blockIdx.y * 256;
-    p.b += blockIdx.y * 8;
-    p.c += blockIdx.y * 8;
-    __shared__ float score[256];
-    __shared__ unsigned index[256];
-    unsigned id = threadIdx.x;
-    float value = p.a[id];
+    unsigned lane = threadIdx.x;
+    if (lane >= 32) return;
+    const float* values = p.a + blockIdx.y * 256;
+    int* ids = reinterpret_cast<int*>(p.b) + blockIdx.y * 8;
+    float* weights = p.c + blockIdx.y * 8;
+    float score[8];
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) score[j] = values[lane + j*32];
+    float peak = 0.f, denom = 0.f, own = 0.f;
     for (unsigned r = 0; r < 8; ++r) {
-        score[id] = value;
-        index[id] = id;
-        __syncthreads();
-        for (unsigned stride = 128; stride; stride >>= 1) {
-            if (id < stride && (score[id+stride] > score[id] ||
-                (score[id+stride] == score[id] && index[id+stride] < index[id]))) {
-                score[id] = score[id+stride];
-                index[id] = index[id+stride];
+        float v = score[0];
+        unsigned index = lane;
+        #pragma unroll
+        for (unsigned j = 1; j < 8; ++j) {
+            if (score[j] > v) {
+                index = lane + j*32;
+                v = score[j];
             }
-            __syncthreads();
         }
-        unsigned winner = index[0];
-        if (!id) reinterpret_cast<int*>(p.b)[r] = winner;
-        if (id == winner) value = -__builtin_inff();
-        __syncthreads();
-    }
-    if (!id) {
-        const int* ids = reinterpret_cast<const int*>(p.b);
-        float denom = 0;
-        for (int i=0; i<8; ++i) {
-            float v = expf(p.a[ids[i]]-p.a[ids[0]]);
-            p.c[i] = v;
-            denom += v;
+        #pragma unroll
+        for (unsigned d = 16; d; d >>= 1) {
+            float other = __shfl_xor(v, d, 32);
+            unsigned id = __shfl_xor(index, d, 32);
+            if (other > v || (other == v && id < index)) {
+                index = id;
+                v = other;
+            }
         }
-        for (int i=0; i<8; ++i) p.c[i] /= denom;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j)
+            if (index == lane + j*32) score[j] = -__builtin_inff();
+        if (!r) peak = v;
+        float w = expf(v - peak);
+        denom += w;
+        if (lane == r) {
+            ids[lane] = index;
+            own = w;
+        }
     }
+    if (lane < 8) weights[lane] = own / denom;
 }
 
 // Group equal expert IDs among 32 routes without reordering the reduction.

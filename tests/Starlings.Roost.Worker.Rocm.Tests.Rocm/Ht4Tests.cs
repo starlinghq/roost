@@ -30,6 +30,45 @@ internal static class Ht4Tests
         return table;
     }
 
+    private static void CheckRouter(HipSession gpu)
+    {
+        const int Rows = 4;
+        float[] gates = new float[Rows * 256];
+        for (int i = 0; i < 256; ++i)
+        {
+            gates[256 + i] = i % 17;
+            gates[512 + i] = i % 32 == 31 ? i : -1000;
+            gates[768 + i] = (float)Math.Sin(i);
+        }
+
+        var source = gpu.Allocate((ulong)gates.Length, DType.F32);
+        var ids = gpu.Allocate(Rows * 8, DType.I32);
+        var weights = gpu.Allocate(Rows * 8, DType.F32);
+        gpu.Upload<float>(source, gates);
+        gpu.Enqueue(gpu.Lookup("route"), 1, Rows, new Qwen4.Step { A = source.Address, B = ids.Address, C = weights.Address, T = Rows });
+        int[] selected = new int[Rows * 8];
+        float[] values = new float[Rows * 8];
+        gpu.Download<int>(ids, selected);
+        gpu.Download<float>(weights, values);
+        for (int row = 0; row < Rows; ++row)
+        {
+            int[] sorted = [.. Enumerable.Range(0, 256).OrderByDescending(i => gates[(row * 256) + i]).Take(8)];
+            double Score(int i) => Math.Exp(gates[(row * 256) + i] - gates[(row * 256) + sorted[0]]);
+            double sum = sorted.Sum(Score);
+            for (int i = 0; i < 8; ++i)
+            {
+                int offset = (row * 8) + i;
+                if (selected[offset] != sorted[i] || !float.IsFinite(values[offset])
+                    || Math.Abs(values[offset] - (Score(sorted[i]) / sum)) > 1e-6)
+                {
+                    throw new InvalidDataException($"Router mismatch at row {row}, selection {i}.");
+                }
+            }
+        }
+
+        Console.WriteLine("PASS: top-eight routes, ties and normalized weights.");
+    }
+
     private static double[] Transform(double[] input)
     {
         var output = new double[input.Length];
@@ -101,6 +140,7 @@ internal static class Ht4Tests
     internal static void Run(HipSession gpu, string checkpoint, bool tiles = false)
     {
         using var file = new HgnFile(checkpoint);
+        CheckRouter(gpu);
         var table = Codebook();
         var decoded = gpu.Allocate((ulong)table.Length, DType.F32);
         var actual = new float[table.Length];
