@@ -1,0 +1,218 @@
+using Starlings.Roost.Abi;
+
+namespace Starlings.Roost.Worker.Rocm;
+
+internal sealed partial class Qwen4
+{
+    internal const int VerifyRows = 4;
+    private const int ConvRing = 8;
+    private const string DraftLayer = "mtp.layers.0.";
+    private readonly bool _hasDraft;
+    private bool _speculate, _drafting, _verifying;
+    private int _stateSlot;
+    private DeviceSpan _draftResidual, _carry, _tokens, _best, _ids, _winner;
+    private readonly Dictionary<string, (int K, int N, bool Experts)> _draftShapes = new(StringComparer.Ordinal);
+
+    internal void DisableDrafting() => _speculate = false;
+
+    private void LoadDraft(string path)
+    {
+        using var draft = new HgnFile(path);
+        void Load(string name, uint type, params int[] shape)
+        {
+            string key = name + ".weight";
+            var entry = draft[key];
+            if (entry.Storage != type || !entry.Shape.AsSpan().SequenceEqual(shape))
+            {
+                throw new InvalidDataException($"Invalid MTP tensor {key}.");
+            }
+
+            var bytes = draft.Read(key);
+            var device = _gpu.Allocate((ulong)bytes.Length, DType.U8);
+            _gpu.Upload<byte>(device, bytes);
+            _weights.Add(key, device);
+        }
+
+        void Dense(string name, int n, int k)
+        {
+            Load(name, 7, n, k);
+            _draftShapes.Add(name, (k, n, false));
+        }
+
+        void Experts(string name, int n, int k)
+        {
+            Load(name, 5, 256, n, k);
+            _draftShapes.Add(name, (k, n, true));
+        }
+
+        void Mixer(string prefix, bool inject)
+        {
+            Load(prefix + "hc_norm", 0, 8192);
+            Load(prefix + "input_mix_weight_down", 7, 256, 8192);
+            Load(prefix + "input_mix_weight_up", 7, 8192, 256);
+            if (inject)
+            {
+                Load(prefix + "block_inject_weight", 7, 4, 8192);
+            }
+        }
+
+        Load("mtp.pre_fc_norm_embedding", 0, 2048);
+        Load("mtp.pre_fc_norm_hidden", 0, 8192);
+        Load("mtp.fc_embedding", 7, 2048, 2048);
+        Load("mtp.fc_hidden", 7, 2048, 2048);
+        Mixer(DraftLayer + "attn_hyper_connection.", true);
+        Mixer(DraftLayer + "mlp_hyper_connection.", true);
+        Mixer("mtp.hyper_connection_mixer.", false);
+        const string Attn = DraftLayer + "self_attn.";
+        Dense(Attn + "q_proj", 8192, 2048);
+        Dense(Attn + "k_proj", 512, 2048);
+        Dense(Attn + "v_proj", 512, 2048);
+        Dense(Attn + "o_proj", 2048, 4096);
+        Load(Attn + "q_norm", 0, 256);
+        Load(Attn + "k_norm", 0, 256);
+        Dense(Attn + "indexer.index_qk_proj", 640, 2048);
+        Load(Attn + "indexer.q_layernorm", 0, 128);
+        Load(Attn + "indexer.k_layernorm", 0, 128);
+        const string Mlp = DraftLayer + "mlp.";
+        Load(Mlp + "gate", 0, 256, 2048);
+        Load(Mlp + "shared_expert_gate", 5, 1, 2048);
+        Dense(Mlp + "shared_expert.gate_proj", 512, 2048);
+        Dense(Mlp + "shared_expert.up_proj", 512, 2048);
+        Dense(Mlp + "shared_expert.down_proj", 2048, 512);
+        Experts(Mlp + "experts.gate_up_proj", 1024, 2048);
+        Experts(Mlp + "experts.down_proj", 2048, 512);
+
+        _indexed[40] = Alloc((Capacity / 4) * 128);
+        _tail[40] = Alloc(64 * 128);
+        _history[40] = Alloc(Capacity * 512);
+        _state[40] = Alloc(Capacity * 512);
+        _draftResidual = Alloc(Chunk * 8192);
+        _tokens = Alloc(Chunk);
+        _carry = Alloc(8192);
+    }
+
+    private void DraftProject(string name, DeviceSpan input, DeviceSpan output)
+    {
+        var (k, n, experts) = _draftShapes[name];
+        Run(experts ? "mtp_experts" : "mtp_linear", experts ? n : n / 8,
+            input, _weights[name + ".weight"], output, _expertIds, x: k, y: n);
+    }
+
+    private void TopOne(Span<int> result)
+    {
+        Run("top_one", 256, _logits, default, _best, _ids, x: Vocab);
+        Run("top_one", 1, _best, _ids, default, _winner, x: 256);
+        _gpu.Download<int>(_winner, result);
+        foreach (int id in result)
+        {
+            ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)id, (uint)Vocab);
+        }
+    }
+
+    // Consume each available (trunk hidden at t, token at t+1) pair, then save the
+    // last trunk hidden for the next chunk. The prompt's first token has no predecessor.
+    private void Prime(ReadOnlySpan<int> tokens, bool shifted, int position)
+    {
+        if (shifted)
+        {
+            Draft(tokens, true, position - 1, false);
+        }
+        else if (tokens.Length > 1)
+        {
+            Draft(tokens[1..], false, position, false);
+        }
+
+        Run("mtp_carry", 32, _residual, _carry, x: tokens.Length - 1, recurrent: true);
+    }
+
+    private int Draft(ReadOnlySpan<int> tokens, bool shifted, int position, bool score)
+    {
+        Span<float> ids = stackalloc float[tokens.Length];
+        for (int i = 0; i < ids.Length; ++i)
+        {
+            ids[i] = tokens[i];
+        }
+
+        _gpu.Upload<float>(_tokens, ids);
+        int targetPosition = _position, targetRows = _rows;
+        _position = position;
+        _rows = tokens.Length;
+        _drafting = true;
+        (_residual, _draftResidual) = (_draftResidual, _residual);
+        try
+        {
+            Run("mtp_shift", 32, _draftResidual, _carry, _qkv, x: shifted ? 1 : 0);
+            Run("grouped_norm", 1, _qkv, _weights["mtp.pre_fc_norm_hidden.weight"], _normalized, x: 8192);
+            Run("mtp_embed", 8, _weights["embed_tokens.weight"], _gate, _tokens);
+            Run("grouped_norm", 1, _gate, _weights["mtp.pre_fc_norm_embedding.weight"], _mixed, x: 2048);
+            Run("mtp_fc", 1280, _normalized, _weights["mtp.fc_hidden.weight"], _mixed,
+                _weights["mtp.fc_embedding.weight"], _residual, _result);
+            Run("mtp_add", 32, _residual, _result);
+            Mix(DraftLayer + "attn_hyper_connection.");
+            Attention(DraftLayer + "self_attn.", 40);
+            if (!score)
+            {
+                return -1;
+            }
+
+            Run("inject", 32, _residual, _inject, _result);
+            Mix(DraftLayer + "mlp_hyper_connection.");
+            FeedForward(DraftLayer + "mlp.");
+            Run("inject", 32, _residual, _inject, _result);
+            Run("mtp_carry", 32, _residual, _carry, x: 0, recurrent: true);
+            Mix("mtp.hyper_connection_mixer.", false);
+            Project("lm_head", _mixed, _logits);
+            Span<int> token = stackalloc int[1];
+            TopOne(token);
+            return token[0];
+        }
+        finally
+        {
+            (_residual, _draftResidual) = (_draftResidual, _residual);
+            _position = targetPosition;
+            _rows = targetRows;
+            _drafting = false;
+        }
+    }
+
+    // The target model decides every returned ID, including the first mismatch.
+    // The index and convolution rings are longer than their lookback plus the
+    // speculative suffix. Overwrite rejected entries on the next step. Each
+    // DeltaNet wave saved one matrix per input row, so rewind is a slot change.
+    internal int GreedyStep(int first, Span<int> result)
+    {
+        if (!_speculate || _position == 0 || result.Length is < 1 or > VerifyRows || result.Length > Capacity - _position)
+        {
+            throw new InvalidOperationException("Speculation requires a primed base model and a bounded verification window.");
+        }
+
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)first, (uint)Vocab);
+        int start = _position;
+        int previous = _last;
+        Span<int> inputs = stackalloc int[result.Length];
+        inputs[0] = first;
+        for (int i = 1; i < inputs.Length; ++i)
+        {
+            inputs[i] = Draft(inputs.Slice(i - 1, 1), true, start + i - 2, true);
+        }
+
+        if (inputs.Length == 1)
+        {
+            Draft(inputs, true, start - 1, false);
+        }
+
+        ForwardCore(inputs, [], result);
+        int count = 1;
+        while (count < inputs.Length && inputs[count] == result[count - 1])
+        {
+            ++count;
+        }
+
+        _position = start + count;
+        _stateSlot = count - 1;
+        _previous = count == 1 ? previous : inputs[count - 2];
+        _last = inputs[count - 1];
+        Prime(inputs[..count], false, start);
+        return count;
+    }
+}

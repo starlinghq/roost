@@ -92,6 +92,7 @@ internal sealed class HgnFile : IDisposable
             long expected = (tensor.Storage, tensor.Codec) switch
             {
                 (0 or 2, 0) => checked(elements * 2),
+                (1, 0) when name.StartsWith("mtp.spec_cost.", StringComparison.Ordinal) => checked(elements * 4),
                 (4, 0) => checked(elements * 8),
                 (5, 2) when k % 256 == 0 => checked(64 + (elements / 16 * 9)),
                 (7, 0) when k % 64 == 0 => checked(elements / 16 * 17),

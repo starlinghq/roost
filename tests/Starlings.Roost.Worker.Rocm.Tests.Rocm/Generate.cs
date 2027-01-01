@@ -5,12 +5,13 @@ namespace Starlings.Roost.Worker.Rocm.Tests;
 
 internal static class Generate
 {
-    internal static void Run(string weights, string table)
+    internal static void Run(string weights, string table, string? draft = null)
     {
         var clock = Stopwatch.StartNew();
-        using var model = new Qwen4(weights, table);
+        using var model = new Qwen4(weights, table, drafter: draft);
         var logits = new float[Qwen4.Vocab];
         Console.WriteLine(JsonSerializer.Serialize(new { loadedMs = clock.Elapsed.TotalMilliseconds }));
+        int[] verified = new int[Qwen4.VerifyRows];
         while (Console.ReadLine() is { } line)
         {
             using var request = JsonDocument.Parse(line);
@@ -22,7 +23,12 @@ internal static class Generate
             }
 
             clock.Restart();
-            model.Reset();
+            int width = request.RootElement.TryGetProperty("width", out var w) ? w.GetInt32() : Qwen4.VerifyRows;
+            ArgumentOutOfRangeException.ThrowIfLessThan(width, 1);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(width, Qwen4.VerifyRows);
+            bool speculate = draft is not null && width > 1;
+            int steps = 0, proposed = 0;
+            model.Reset(speculate: speculate);
             int chunk = request.RootElement.TryGetProperty("chunk", out var size) ? size.GetInt32() : Qwen4.Chunk;
             ArgumentOutOfRangeException.ThrowIfLessThan(chunk, 1);
             ArgumentOutOfRangeException.ThrowIfGreaterThan(chunk, Qwen4.Chunk);
@@ -63,11 +69,34 @@ internal static class Generate
                     break;
                 }
 
+                if (speculate)
+                {
+                    bool stop = false;
+                    while (!stop && output.Count < limit)
+                    {
+                        int n = Math.Min(width, limit - output.Count);
+                        int count = model.GreedyStep(output[^1], verified.AsSpan(0, n));
+                        steps++;
+                        proposed += n - 1;
+                        for (int i = 0; i < count; ++i)
+                        {
+                            output.Add(verified[i]);
+                            if (verified[i] is 248046 or 248044)
+                            {
+                                stop = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    break;
+                }
+
                 model.Forward(best, logits);
             }
 
             double wall = clock.Elapsed.TotalMilliseconds;
-            Console.WriteLine(JsonSerializer.Serialize(new { output, first, peak, wall }));
+            Console.WriteLine(JsonSerializer.Serialize(new { output, first, peak, wall, steps, proposed }));
         }
     }
 }

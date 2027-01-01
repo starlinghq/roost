@@ -25,7 +25,7 @@ if (!Qwen4Assets.Matches(tokenizer, Qwen4Assets.TokenizerHash))
     throw new InvalidDataException("Tokenizer digest mismatch.");
 }
 
-const int StateFloats = (30 * ((32 * 128 * 128) + (3 * 8192))) + (9 * 8192) + (10 * 64 * 128);
+int stateFloats = (30 * ((32 * 128 * 128 * (Qwen4Assets.DraftEnabled ? 4 : 1)) + (8 * 8192))) + (24 * 8192) + (10 * 64 * 128);
 var profile = new RoostModelProfile
 {
     ModelId = Qwen4Assets.Name,
@@ -54,8 +54,8 @@ var profile = new RoostModelProfile
         new StateGroupDescriptor
         {
             Name = "linear", Index = 1, Kind = StateGroupKind.Recurrent, Layers = [],
-            BlockSize = 1, DType = DType.F32, RecurrentStateShape = [StateFloats],
-            BytesPerBlock = StateFloats * sizeof(float),
+            BlockSize = 1, DType = DType.F32, RecurrentStateShape = [stateFloats],
+            BytesPerBlock = stateFloats * sizeof(float),
         },
     ],
 };

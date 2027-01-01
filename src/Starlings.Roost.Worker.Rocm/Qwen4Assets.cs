@@ -9,6 +9,9 @@ internal static class Qwen4Assets
     internal const string Name = "qwen4-35b-a3b-abliterated";
     internal const string Model = Name + ".hgn";
     internal const string Table = Name + "-ngram.hgn";
+    internal const string Draft = "qwen4-35b-a3b-drafter-v2.hgn";
+    internal const string DraftHash = "db6da154237b1f6e4b33234ac9cbc62bc2052389c6d99ce3b0fdbefbc42b5d2c";
+    internal static bool DraftEnabled => Environment.GetEnvironmentVariable("ROOST_STRIX_MTP") == "1";
     internal const string Tokenizer = "tokenizer/tokenizer.json";
     internal const string ModelHash = "b1316f17e622439b1f1e004296c69e53b026055f1816e80210478f66ac39f49e";
     internal const string TableHash = "d9e6c9e3bd94bdba3be9e8e03bb2f45377a6e31ee74760b0e98b54bcdc2d6fd4";

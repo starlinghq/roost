@@ -26,6 +26,12 @@ internal static class Program
             throw new InvalidOperationException("Run the hardware tests through tools/gpu-lease.");
         }
 
+        if (args is ["--mtp", var target, var sidecar, var draft])
+        {
+            Generate.Run(target, sidecar, draft);
+            return;
+        }
+
         if (args is ["--generate", var weights, var table])
         {
             Generate.Run(weights, table);
