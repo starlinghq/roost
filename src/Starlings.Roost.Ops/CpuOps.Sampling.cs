@@ -1,4 +1,5 @@
 using Starlings.Roost.Abi;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using static Starlings.Roost.Ops.CpuElements;
 
@@ -134,32 +135,40 @@ public readonly partial struct CpuOps
             {
                 float* logit = (float*)a.Logits.Address + ((long)r * stride);
                 uint* bits = mask ? (uint*)a.Mask.Address + (r * words) : null;
-                if (penalties)
-                {
-                    int* counts = (int*)a.TokenCounts.Address + ((long)r * a.Vocab);
-                    uint* seen = prompt ? (uint*)a.PromptMask.Address + (r * words) : null;
-                    float rep = (float)Load(a.RepetitionPenalty.Address, DType.F32, r);
-                    float pres = (float)Load(a.PresencePenalty.Address, DType.F32, r);
-                    float freq = (float)Load(a.FrequencyPenalty.Address, DType.F32, r);
-                    Penalise(logit, a.Vocab, counts, seen, rep, pres, freq, fp32, z);
-                }
-                else
-                {
-                    for (int v = 0; v < a.Vocab; v++)
-                    {
-                        z[v] = logit[v];
-                    }
-                }
-
                 float temp = (float)Load(a.Temperature.Address, DType.F32, r);
                 int topK = (int)LoadInt(a.TopK.Address, DType.I32, r);
                 double topP = Load(a.TopP.Address, DType.F32, r);
                 double minP = Load(a.MinP.Address, DType.F32, r);
                 ulong seed = (ulong)LoadInt(a.Seeds.Address, DType.U64, r);
                 ulong offset = (ulong)LoadInt(a.Offsets.Address, DType.U64, r);
-                int id = fp32
-                    ? SampleRowF32(z, a.Vocab, bits, temp, topK, (float)topP, (float)minP, seed, offset, prob, order)
-                    : SampleRow(z, a.Vocab, bits, temp, topK, topP, minP, seed, offset, prob, order);
+                int id = !fp32 && !penalties && !mask && a.Vocab >= 8192 && float.IsFinite(temp)
+                    && temp > 0f && topK <= 0 && topP >= 1 && minP <= 0
+                    ? TryBoundedDraw(logit, a.Vocab, temp, CpuPhilox.Uniform(seed, offset), prob, order)
+                    : -1;
+                if (id < 0)
+                {
+                    if (penalties)
+                    {
+                        int* counts = (int*)a.TokenCounts.Address + ((long)r * a.Vocab);
+                        uint* seen = prompt ? (uint*)a.PromptMask.Address + (r * words) : null;
+                        float rep = (float)Load(a.RepetitionPenalty.Address, DType.F32, r);
+                        float pres = (float)Load(a.PresencePenalty.Address, DType.F32, r);
+                        float freq = (float)Load(a.FrequencyPenalty.Address, DType.F32, r);
+                        Penalise(logit, a.Vocab, counts, seen, rep, pres, freq, fp32, z);
+                    }
+                    else
+                    {
+                        for (int v = 0; v < a.Vocab; v++)
+                        {
+                            z[v] = logit[v];
+                        }
+                    }
+
+                    id = fp32
+                        ? SampleRowF32(z, a.Vocab, bits, temp, topK, (float)topP, (float)minP, seed, offset, prob, order)
+                        : SampleRow(z, a.Vocab, bits, temp, topK, topP, minP, seed, offset, prob, order);
+                }
+
                 ((int*)a.Ids.Address)[r] = id;
                 if (logprobs || top > 0)
                 {
@@ -190,6 +199,108 @@ public readonly partial struct CpuOps
             NativeMemory.Free(prob);
             NativeMemory.Free(order);
         }
+    }
+
+    // For an unfiltered draw we can sometimes certify the result without
+    // evaluating exp for the entire tail. No token is removed from the
+    // distribution. If the omitted mass could move the draw, use SampleRow.
+    private static unsafe int TryBoundedDraw(float* logits, int n, float temp, double uniform, double* prob, int* order)
+    {
+        int lanes = Vector<float>.Count;
+        int offset = 0;
+        var peaks = new Vector<float>(float.NegativeInfinity);
+        for (; offset <= n - lanes; offset += lanes)
+        {
+            var values = new Vector<float>(new ReadOnlySpan<float>(logits + offset, lanes));
+            peaks = Vector.ConditionalSelect(Vector.GreaterThan(values, peaks), values, peaks);
+        }
+
+        float maximum = float.NegativeInfinity;
+        for (int i = 0; i < lanes; ++i)
+        {
+            maximum = Math.Max(maximum, peaks[i]);
+        }
+
+        for (; offset < n; ++offset)
+        {
+            if (logits[offset] > maximum)
+            {
+                maximum = logits[offset];
+            }
+        }
+
+        if (!float.IsFinite(maximum))
+        {
+            return -1;
+        }
+
+        // Every skipped finite weight is at most exp(-20) < 3e-9.
+        int count = 0;
+        double sum = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            double diff = (double)logits[i] - maximum;
+            if (diff >= -20.0 * temp)
+            {
+                // Prefer the full pass for a diffuse row. A dense initial
+                // region is only a cost signal and cannot affect the draw.
+                if (count == 8192 || (count == 256 && i < 1024))
+                {
+                    return -1;
+                }
+
+                order[count++] = i;
+                prob[i] = Math.Exp(diff / temp);
+                sum += prob[i];
+            }
+        }
+
+        // Include one extra element to detect any tie at the edge. For
+        // positive normal weights a common division cannot change order
+        // unless two distinct values round to the same quotient.
+        const int Limit = 65;
+        int* heap = stackalloc int[Limit];
+        int k = Math.Min(Limit, count);
+        new ReadOnlySpan<int>(order, k).CopyTo(new Span<int>(heap, k));
+        BestK(heap, order, count, k, prob);
+        for (int i = 1; i < k; ++i)
+        {
+            double a = prob[heap[i - 1]], b = prob[heap[i]];
+            if (a != b && a - b <= a * 1e-14)
+            {
+                return -1;
+            }
+        }
+
+        // Compare in unnormalised units. The sequential sums of positive
+        // terms each have relative error <= n*u/(1-n*u), u = 2^-53. Cover
+        // both sums, the divisions, the draw and prefix additions with
+        // slack. The maximum contributes 1, so subnormal errors fit too.
+        double upper = sum + ((n - count) * 3e-9);
+        double margin = upper * n * (64.0 / 9007199254740992.0);
+        double lo = (uniform * sum) - margin, hi = (uniform * upper) + margin;
+        double run = 0;
+        for (int i = 0; i < k; ++i)
+        {
+            double weight = prob[heap[i]];
+            if (weight <= 3e-9 || (k < count && weight == prob[heap[k - 1]]))
+            {
+                break;
+            }
+
+            run += weight;
+            if (run > hi)
+            {
+                return heap[i];
+            }
+
+            if (run >= lo)
+            {
+                break;
+            }
+        }
+
+        return -1;
     }
 
     private static unsafe void Penalise(float* logit, int vocab, int* counts, uint* prompt, float rep, float pres, float freq, bool fp32, double* z)
