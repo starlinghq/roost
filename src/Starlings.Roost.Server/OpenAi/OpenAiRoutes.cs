@@ -33,9 +33,11 @@ internal sealed class OpenAiRoutes
 
     private string ModelId => _client.Model.ModelId;
 
-    /// <summary><c>GET /v1/models</c>: the one model this server serves.</summary>
+    /// <summary><c>GET /v1/models</c>: the base model and preloaded LoRA selections.</summary>
     public Task ModelsAsync(HttpContext context) =>
-        WriteJsonAsync(context, new ModelListBody("list", [new ModelBody(ModelId, "model", _created, "roost")]), OpenAiJsonContext.Default.ModelListBody);
+        WriteJsonAsync(context, new ModelListBody("list",
+            [.. _client.Model.ResidentLoraModels.Prepend(ModelId).Select(id => new ModelBody(id, "model", _created, "roost"))]),
+            OpenAiJsonContext.Default.ModelListBody);
 
     /// <summary><c>POST /v1/chat/completions</c>.</summary>
     public Task ChatCompletionsAsync(HttpContext context) => RunAsync(context, async ct =>

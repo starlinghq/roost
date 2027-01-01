@@ -23,7 +23,7 @@ public enum AddResult
     /// <summary>The prompt alone needs more blocks than a pool has (<see cref="RoostErrorCode.PromptTooLong"/>).</summary>
     PromptTooLong,
 
-    /// <summary>The request uses a feature the planner does not support yet (LoRA, grammar, multimodal, pooling, decision, speculation).</summary>
+    /// <summary>The request uses a feature the planner does not support yet (nonresident LoRA, grammar, multimodal, pooling, decision, speculation).</summary>
     Unsupported,
 }
 
@@ -80,7 +80,7 @@ public enum ForkResult
 /// sequence of calls (<see cref="PlannerInput"/>) and the block manager's initial state. <see cref="PlannedStep.Digest"/>
 /// fingerprints a plan so a recorded run can be replayed and compared.</para>
 /// <para><b>Threading.</b> Engine thread only, like the pools.</para>
-/// <para><b>Not supported yet</b> (reported by <see cref="AddResult.Unsupported"/> or a constructor exception): LoRA,
+/// <para><b>Not supported yet</b> (reported by <see cref="AddResult.Unsupported"/> or a constructor exception): nonresident LoRA,
 /// grammar, multimodal input, pooling and decision rows, speculation, more than one recurrent group, and the cross,
 /// draft, adapter, expert and encoder-output group kinds. Prefix-cache hits start a sequence at a nonzero computed
 /// count in R-030; admission refusals live in AdmissionController and AdmittedPlanner (R-031), above this class.</para>
@@ -177,7 +177,7 @@ public sealed class StepPlanner
     public AddResult Add(Request request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (request.Lora.Value != 0 || request.Grammar.Value != 0 || request.ResponseFormat.Value != 0 || !request.MultimodalParts.IsDefaultOrEmpty
+        if (request.Lora.Value > (ulong)_options.ResidentLoraSlots || request.Grammar.Value != 0 || request.ResponseFormat.Value != 0 || !request.MultimodalParts.IsDefaultOrEmpty
             || request.Decision is not null || request.Pooling is not null
             || request.Speculation.Mode is not (SpeculationMode.Default or SpeculationMode.Disabled))
         {
@@ -916,7 +916,7 @@ public sealed class StepPlanner
                 PositionOffset = (uint)start,
                 GroupBlocksStart = (uint)gbStart,
                 RecurrentSlot = s.Slot,
-                LoraSlot = -1,
+                LoraSlot = (int)s.Request.Lora.Value - 1,
                 GrammarSlot = -1,
                 EmbeddingSlot = -1,
                 SamplingIndex = (uint)sampling.Count,

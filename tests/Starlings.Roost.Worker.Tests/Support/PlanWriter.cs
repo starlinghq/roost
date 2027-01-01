@@ -25,6 +25,9 @@ public sealed record TestSequence(ulong Handle, int[] Tokens, int PositionOffset
     /// <summary>The row's grammar slot; -1 when it has none.</summary>
     public int GrammarSlot { get; init; } = -1;
 
+    /// <summary>Resident LoRA slot or -1.</summary>
+    public int LoraSlot { get; init; } = -1;
+
     /// <summary>Sampling record (greedy by default).</summary>
     public PlanSampling Sampling { get; init; } = new() { Temperature = 0f, TopP = 1f, TopK = 0, RepetitionPenalty = 1f, Flags = SamplingOptions.Greedy };
 }
@@ -69,7 +72,7 @@ public static class PlanWriter
                 PositionOffset = (uint)s.PositionOffset,
                 GroupBlocksStart = (uint)(row * groupCount),
                 RecurrentSlot = s.RecurrentSlot,
-                LoraSlot = -1,
+                LoraSlot = s.LoraSlot,
                 GrammarSlot = s.GrammarSlot,
                 EmbeddingSlot = -1,
                 SamplingIndex = (uint)sampling.Count,

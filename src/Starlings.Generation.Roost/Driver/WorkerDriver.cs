@@ -261,6 +261,7 @@ internal sealed class WorkerDriver : IGenerationBackend
         blocks = new BlockManager(groups, capacities);
         return new StepPlanner(blocks, new PlannerOptions
         {
+            ResidentLoraSlots = profile.ResidentLoraModels.Length,
             MaxTokensPerStep = profile.MaxTokensPerStep,
             MaxSequencesPerStep = profile.MaxSequencesPerStep,
             ModelStopTokenIds = profile.StopTokenIds,

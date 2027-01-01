@@ -68,7 +68,7 @@ internal sealed record Script
 }
 
 /// <summary>One step as the worker saw it.</summary>
-internal sealed record SeenStep(ulong StepId, int Sequences, int Tokens, int[] ChunkTokens, int[] PositionOffsets, uint[] MaxNewTokensLeft, int[] StopIds);
+internal sealed record SeenStep(ulong StepId, int Sequences, int Tokens, int[] ChunkTokens, int[] PositionOffsets, uint[] MaxNewTokensLeft, int[] StopIds, int[] LoraSlots);
 
 /// <summary>
 /// A step executor that runs no model: it reads each plan with the eager worker's own <see cref="StepPlanReader"/> against the
@@ -154,7 +154,7 @@ internal sealed class ScriptedExecutor : IStepExecutor
             [.. parsed.Sequences.Select(static s => s.TokenCount)],
             [.. parsed.Sequences.Select(static s => s.PositionOffset)],
             [.. parsed.Sequences.Select(static s => s.MaxNewTokensLeft)],
-            parsed.StopIds));
+            parsed.StopIds, [.. parsed.Sequences.Select(static s => s.LoraSlot)]));
 
         if (_script.DelayMs > 0)
         {

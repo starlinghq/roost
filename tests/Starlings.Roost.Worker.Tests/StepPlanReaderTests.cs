@@ -19,6 +19,17 @@ public sealed class StepPlanReaderTests
     }
 
     [Fact]
+    public void TheWorkerMustOptIntoEachResidentSlot()
+    {
+        var row = new TestSequence(1, [5], 0, [0], 0) { LoraSlot = 1 };
+        Assert.Equal(PlanRejection.Unsupported, Rejection(Plan(row)));
+        var limits = Limits with { ResidentLoraSlots = 2 };
+        Assert.Equal(1, StepPlanReader.Parse(Plan(row), limits).Sequences[0].LoraSlot);
+        Assert.Throws<PlanRejectedException>(() => StepPlanReader.Parse(Plan(row with { LoraSlot = 2 }), limits));
+        Assert.Throws<PlanRejectedException>(() => StepPlanReader.Parse(Plan(row with { LoraSlot = -2 }), limits));
+    }
+
+    [Fact]
     public void ReadsAPrefillAndADecodeSequence()
     {
         var plan = StepPlanReader.Parse(

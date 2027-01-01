@@ -23,6 +23,39 @@ public sealed class ChatClientTests
     private static CancellationToken Timeout => TestContext.Current.CancellationToken;
 
     [Fact]
+    public async Task ResidentAdaptersUseTheSelectedSlotThroughAllChunksAndReturnToBase()
+    {
+        var executors = new List<ScriptedExecutor>();
+        await using var client = await TestRig.InProcessAsync(new Script { Tokens = ReplyIds }, executors,
+            o => o with { Model = o.Model with { ResidentLoraModels = ["a", "b"] } },
+            limits: TestRig.Limits() with { ResidentLoraSlots = 2 });
+        var steps = executors.Single().Steps;
+        foreach (var (id, slot) in new[] { ("b", 1), ("a", 0), (TestRig.ModelId, -1), ("b", 1) })
+        {
+            steps.Clear();
+            var options = new ChatOptions { ModelId = id };
+            var reply = await client.GetResponseAsync(Hi, options, Timeout);
+            Assert.Equal(id, reply.ModelId);
+            Assert.Equal(id, options.ModelId);
+            Assert.NotEmpty(steps);
+            Assert.All(steps, s => Assert.Equal([slot], s.LoraSlots));
+        }
+
+        steps.Clear();
+        Assert.Throws<RoostChatException>(() => client.GetStreamingResponseAsync(Hi, new ChatOptions { ModelId = "unknown" }, Timeout));
+        Assert.Empty(steps);
+    }
+
+    [Fact]
+    public void AdapterIdsCannotBeAmbiguous()
+    {
+        var model = TestRig.Profile();
+        Assert.Throws<ArgumentException>(() => (model with { ResidentLoraModels = ["a", "a"] }).Validate());
+        Assert.Throws<ArgumentException>(() => (model with { ResidentLoraModels = [model.ModelId] }).Validate());
+        Assert.Throws<ArgumentException>(() => (model with { ResidentLoraModels = [" "] }).Validate());
+    }
+
+    [Fact]
     public async Task GetResponseReturnsTheDecodedTextStopsOnTheStopIdAndReportsUsage()
     {
         var executors = new List<ScriptedExecutor>();

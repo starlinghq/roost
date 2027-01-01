@@ -13,6 +13,18 @@ public sealed class StepPlannerTests
         new(m, new PlannerOptions { MaxTokensPerStep = tokens, MaxSequencesPerStep = rows, MaxChunkTokens = chunk });
 
     [Fact]
+    public void ResidentSlotsUseOneBasedHandlesAndRejectUnknownHandles()
+    {
+        var p = new StepPlanner(Hybrid(200, 16), new PlannerOptions { ResidentLoraSlots = 2 });
+        Assert.Equal(AddResult.Unsupported, p.Add(Req(1, 4) with { Lora = new LoraHandle(3) }));
+        Assert.Equal(AddResult.Unsupported, p.Add(Req(2, 4) with { Lora = new LoraHandle(ulong.MaxValue) }));
+        Assert.Equal(AddResult.Added, p.Add(Req(3, 4) with { Lora = new LoraHandle(2) }));
+        Assert.Equal(AddResult.Added, p.Add(Req(4, 4)));
+        Assert.Equal(AddResult.Added, p.Add(Req(5, 4) with { Lora = new LoraHandle(1) }));
+        Assert.Equal([1, -1, 0], p.Plan()!.Sequences.Select(s => s.LoraSlot).ToArray());
+    }
+
+    [Fact]
     public void TokenBudgetAndSequenceCapBoundEveryPlan()
     {
         var p = Make(Hybrid(200, 16), tokens: 10, rows: 3);

@@ -11,6 +11,9 @@ namespace Starlings.Roost.Engine.Scheduling;
 /// </remarks>
 public sealed record PlannerOptions
 {
+    /// <summary>Fixed, preloaded LoRA slots. Handle 0 selects the base, handle i + 1 selects slot i.</summary>
+    public int ResidentLoraSlots { get; init; }
+
     /// <summary>Tokens one plan may carry (decode rows count one, prefill chunks as many as they hold).</summary>
     public int MaxTokensPerStep { get; init; } = 2048;
 
@@ -44,6 +47,7 @@ public sealed record PlannerOptions
     internal void Validate()
     {
         PrefixCache?.Validate();
+        ArgumentOutOfRangeException.ThrowIfNegative(ResidentLoraSlots);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxTokensPerStep);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxSequencesPerStep);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxChunkTokens);

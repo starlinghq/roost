@@ -72,7 +72,11 @@ public readonly record struct PlanLimits(
     int AttentionGroup,
     int GroupCount,
     bool Sampling = false,
-    bool SampledInputs = false);
+    bool SampledInputs = false)
+{
+    /// <summary>Number of immutable LoRA slots available on this worker. Zero disables adapter plans.</summary>
+    public int ResidentLoraSlots { get; init; }
+}
 
 /// <summary>One sequence of a validated plan.</summary>
 /// <param name="Handle">The engine's id for the sequence, echoed in the result.</param>
@@ -101,6 +105,9 @@ public readonly record struct ParsedSequence(
     PlanSampling Sampling = default,
     bool SampledInput = false)
 {
+    /// <summary>Index into the immutable resident adapter table or -1 for the base model.</summary>
+    public int LoraSlot { get; init; } = -1;
+
     /// <summary>Keys in the cache after this chunk.</summary>
     public int KvLength => PositionOffset + TokenCount;
 }
@@ -152,7 +159,7 @@ public sealed class ParsedPlan
 /// The eager worker runs what a single-GPU M0 step needs: greedy sampling (or, with <see cref="PlanLimits.Sampling"/>, the
 /// full sampling table of the CPU sampler, each value checked for range), one chunk per sequence, contiguous tokens in
 /// sequence order, positions consecutive from <c>position_offset</c>, no cache ops, no speculation, no head rows, no
-/// LoRA, grammar or embedding inputs, and sampled-input rows (R-032) only with <see cref="PlanLimits.SampledInputs"/>.
+/// unbound LoRA, grammar or embedding inputs, and sampled-input rows (R-032) only with <see cref="PlanLimits.SampledInputs"/>.
 /// Anything else is refused with <see cref="PlanRejection.Unsupported"/>.
 /// </remarks>
 public static class StepPlanReader
@@ -259,9 +266,9 @@ public static class StepPlanReader
             }
 
             expectedStart += (int)s.TokenCount;
-            if ((s.Flags & (SequenceOptions.Verify | SequenceOptions.HeadRow)) != 0 || s.DraftCount != 0 || s.LoraSlot >= 0 || s.GrammarSlot >= 0 || s.EmbeddingSlot >= 0)
+            if ((s.Flags & (SequenceOptions.Verify | SequenceOptions.HeadRow)) != 0 || s.DraftCount != 0 || s.LoraSlot < -1 || s.LoraSlot >= limits.ResidentLoraSlots || s.GrammarSlot >= 0 || s.EmbeddingSlot >= 0)
             {
-                throw Reject(PlanRejection.Unsupported, $"sequence {i}: verification, head rows, drafts, LoRA, grammar and embedding inputs are not run by the eager worker");
+                throw Reject(PlanRejection.Unsupported, $"sequence {i}: verification, head rows, drafts, unbound LoRA slots, grammar and embedding inputs are not run by the eager worker");
             }
 
             if (s.PositionOffset > int.MaxValue / 2 || s.PositionOffset + s.TokenCount > (ulong)limits.AttentionBlocks * (ulong)limits.BlockSize)
@@ -334,7 +341,7 @@ public static class StepPlanReader
             }
 
             totalBlocks += pages;
-            parsed[i] = new ParsedSequence(s.SequenceHandle, (int)s.TokenStart, (int)s.TokenCount, (int)s.PositionOffset, slot, sample, blocks, (int)s.StopStart, (int)s.StopCount, s.MaxNewTokensLeft, sp, (s.Flags & SequenceOptions.SampledInput) != 0);
+            parsed[i] = new ParsedSequence(s.SequenceHandle, (int)s.TokenStart, (int)s.TokenCount, (int)s.PositionOffset, slot, sample, blocks, (int)s.StopStart, (int)s.StopCount, s.MaxNewTokensLeft, sp, (s.Flags & SequenceOptions.SampledInput) != 0) { LoraSlot = s.LoraSlot };
         }
 
         if (expectedStart != h.TokenCount)
