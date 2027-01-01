@@ -1,0 +1,397 @@
+using System.Runtime.InteropServices;
+using Starlings.Roost.Abi;
+
+namespace Starlings.Roost.Worker.Rocm;
+
+// Experimental eager execution of the text-only Qwen4-35B-A3B HT4 geometry on one gfx1151 APU.
+// A model owns its session and one sequence slot. Starting at position zero resets recurrent state.
+internal sealed partial class Qwen4 : IDisposable
+{
+    internal const int Vocab = 248320;
+    internal const int Capacity = 2048;
+    private const int Eos = 248044;
+    private const string Table = "layers.1.ple.ngram_embedding.weight";
+    private readonly HipSession _gpu;
+    private readonly HgnFile _table;
+    private readonly Dictionary<string, nint> _functions = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DeviceSpan> _weights = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Ht4Matrix> _matrices = new(StringComparer.Ordinal);
+    private readonly DeviceSpan[] _state = new DeviceSpan[40];
+    private readonly DeviceSpan[] _history = new DeviceSpan[40];
+    private readonly ulong[] _multipliers, _offsets, _sizes;
+    private readonly float[] _fp8 = new float[256];
+    private readonly float[] _embedding = new float[2048];
+    private readonly DeviceSpan _residual, _normalized, _low, _gate, _inject, _mixed;
+    private readonly DeviceSpan _qkv, _z, _a, _b, _values, _result, _tableRow, _pleHistory;
+    private readonly DeviceSpan _logits, _rotated, _partial;
+    private readonly DeviceSpan _expertIds, _expertGates, _expertWeights, _gateUp, _active, _expertOut;
+    private readonly DeviceSpan _sharedGate, _sharedUp, _shared, _sharedOut, _sharedWeight;
+    private int _position;
+    private int _last = Eos, _previous = Eos;
+
+    internal int Position => _position;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Step
+    {
+        internal nint A, B, C, D, E, F, G, H, I, J;
+        internal int X, Y, Z, T;
+    }
+
+    private DeviceSpan Alloc(int size) => _gpu.Allocate(checked((ulong)size), DType.F32);
+
+    internal Qwen4(string checkpoint, string table)
+    {
+        using var file = new HgnFile(checkpoint);
+        _table = new HgnFile(table);
+        try
+        {
+            _gpu = new HipSession();
+            try
+            {
+                _rotated = Alloc(16384);
+                _partial = Alloc(Vocab);
+                _residual = Alloc(8192);
+                _normalized = Alloc(8192);
+                _low = Alloc(256);
+                _gate = Alloc(8192);
+                _inject = Alloc(4);
+                _mixed = Alloc(2048);
+                _result = Alloc(2048);
+                _qkv = Alloc(8192);
+                _z = Alloc(4096);
+                _a = Alloc(512);
+                _b = Alloc(512);
+                _values = Alloc(4096);
+                _tableRow = Alloc(2048);
+                _pleHistory = Alloc(8192 * 9);
+                _expertIds = _gpu.Allocate(8, DType.I32);
+                _expertGates = Alloc(256);
+                _expertWeights = Alloc(8);
+                _gateUp = Alloc(8192);
+                _active = Alloc(4096);
+                _expertOut = Alloc(16384);
+                _sharedGate = Alloc(512);
+                _sharedUp = Alloc(512);
+                _shared = Alloc(512);
+                _sharedOut = Alloc(2048);
+                _sharedWeight = Alloc(1);
+                _logits = Alloc(Vocab);
+                const string Ngrams = "layers.1.ple.ple_embedding.";
+                _multipliers = Numbers(file, Ngrams + "layer_multipliers", 3);
+                _offsets = Numbers(file, Ngrams + "ngram_heads_offsets", 16);
+                _sizes = Numbers(file, Ngrams + "ngram_heads_vocab_sizes", 16);
+                InitTable();
+                LoadWeights(file);
+            }
+            catch
+            {
+                _gpu.Dispose();
+                throw;
+            }
+        }
+        catch
+        {
+            _table.Dispose();
+            throw;
+        }
+    }
+
+    private static ulong[] Numbers(HgnFile file, string name, int count)
+    {
+        if (file[name].Storage != 4 || file[name].Bytes != 8L * count)
+        {
+            throw new InvalidDataException(name);
+        }
+
+        return MemoryMarshal.Cast<byte, ulong>(file.Read(name)).ToArray();
+    }
+
+    private void InitTable()
+    {
+        var entry = _table[Table];
+        if (entry.Storage != 10 || entry.Shape is not [128, 1250028, 128])
+        {
+            throw new InvalidDataException("Unexpected n-gram table.");
+        }
+
+        Span<byte> tail = stackalloc byte[4];
+        _table.ReadSlice(Table, entry.Bytes - 4, tail);
+        float scale = BitConverter.ToSingle(tail);
+        if (!float.IsFinite(scale) || scale <= 0 || _sizes.Contains(0UL))
+        {
+            throw new InvalidDataException("Invalid n-gram table metadata.");
+        }
+
+        for (int i = 0; i < _fp8.Length; i++)
+        {
+            int e = (i >> 3) & 15, f = i & 7;
+            float v = e == 0 ? f / 512f : MathF.ScaleB(1 + (f / 8f), e - 7);
+            _fp8[i] = (i & 127) == 127 ? float.NaN : v * (i < 128 ? scale : -scale);
+        }
+    }
+
+    private void Gather(int token)
+    {
+        Span<byte> bytes = stackalloc byte[128];
+        ulong hash = ((ulong)token * _multipliers[0]) ^ ((ulong)_last * _multipliers[1]);
+        for (int i = 0; i < 16; ++i)
+        {
+            if (i == 8)
+            {
+                hash ^= (ulong)(_last == Eos ? Eos : _previous) * _multipliers[2];
+            }
+
+            ulong row = checked(_offsets[i] + (hash % _sizes[i]));
+            _table.ReadSlice(Table, checked((long)row * 128), bytes);
+            for (int j = 0; j < bytes.Length; j++)
+            {
+                _embedding[(i * 128) + j] = _fp8[bytes[j]];
+            }
+        }
+
+        _gpu.Upload<float>(_tableRow, _embedding);
+    }
+
+    private void LoadWeights(HgnFile file)
+    {
+        void Weight(string name, uint format, params int[] shape)
+        {
+            var tensor = file[name];
+            if (tensor.Storage != format || !tensor.Shape.AsSpan().SequenceEqual(shape))
+            {
+                throw new InvalidDataException($"Mismatched geometry for {name}.");
+            }
+
+            byte[] data = file.Read(name);
+            var buffer = _gpu.Allocate((ulong)data.Length, DType.U8);
+            _gpu.Upload<byte>(buffer, data);
+            _weights.Add(name, buffer);
+        }
+
+        void Projection(string name, int n, int k, int count = 1)
+        {
+            var m = _gpu.LoadHt4(file, name);
+            if (m.N != n || m.K != k || m.Experts != count)
+            {
+                throw new InvalidDataException($"Mismatched projection geometry for {name}.");
+            }
+
+            _matrices.Add(name, m);
+        }
+
+        void Mixer(string prefix, bool inject)
+        {
+            Weight(prefix + "hc_norm.weight", 0, 8192);
+            Weight(prefix + "input_mix_weight_down.weight", 7, 256, 8192);
+            Weight(prefix + "input_mix_weight_up.weight", 7, 8192, 256);
+            if (inject)
+            {
+                Weight(prefix + "block_inject_weight.weight", 7, 4, 8192);
+            }
+        }
+
+        Weight("embed_tokens.weight", 5, Vocab, 2048);
+        const string Ple = "layers.1.ple.";
+        Weight(Ple + "key_proj.weight", 0, 8192, 2048);
+        Weight(Ple + "value_proj.weight", 0, 2048, 2048);
+        Weight(Ple + "conv1d.weight", 0, 8192, 1, 4);
+        Weight(Ple + "norm_key.weight", 0, 8192);
+        Weight(Ple + "norm_query.weight", 0, 8192);
+        Weight(Ple + "norm_conv.weight", 0, 8192);
+        for (int i = 0; i < 40; ++i)
+        {
+            string layer = $"layers.{i}.";
+            Mixer(layer + "attn_hyper_connection.", true);
+            Mixer(layer + "mlp_hyper_connection.", true);
+            if ((i % 4) == 3)
+            {
+                string p = layer + "self_attn.";
+                Projection(p + "q_proj", 8192, 2048);
+                Projection(p + "k_proj", 512, 2048);
+                Projection(p + "v_proj", 512, 2048);
+                Projection(p + "o_proj", 2048, 4096);
+                Weight(p + "q_norm.weight", 0, 256);
+                Weight(p + "k_norm.weight", 0, 256);
+                _history[i] = Alloc(Capacity * 512);
+                _state[i] = Alloc(Capacity * 512);
+            }
+            else
+            {
+                string p = layer + "linear_attn.";
+                Projection(p + "in_proj_qkv", 8192, 2048);
+                Projection(p + "in_proj_z", 4096, 2048);
+                Projection(p + "out_proj", 2048, 4096);
+                Weight(p + "in_proj_a.weight", 5, 32, 2048);
+                Weight(p + "in_proj_b.weight", 5, 32, 2048);
+                Weight(p + "conv1d.weight", 0, 8192, 1, 4);
+                Weight(p + "dt_bias", 0, 32);
+                Weight(p + "A_log", 0, 32);
+                Weight(p + "norm.weight", 0, 128);
+                _history[i] = Alloc(3 * 8192);
+                _state[i] = Alloc(32 * 128 * 128);
+            }
+
+            string mlp = layer + "mlp.";
+            Weight(mlp + "gate.weight", 0, 256, 2048);
+            Weight(mlp + "shared_expert_gate.weight", 5, 1, 2048);
+            Projection(mlp + "shared_expert.gate_proj", 512, 2048);
+            Projection(mlp + "shared_expert.up_proj", 512, 2048);
+            Projection(mlp + "shared_expert.down_proj", 2048, 512);
+            Projection(mlp + "experts.gate_up_proj", 1024, 2048, 256);
+            Projection(mlp + "experts.down_proj", 2048, 512, 256);
+        }
+
+        Mixer("hyper_connection_mixer.", false);
+        Projection("lm_head", Vocab, 2048);
+    }
+
+    private void Run(string name, int blocks, DeviceSpan a, DeviceSpan b = default, DeviceSpan c = default,
+        DeviceSpan d = default, DeviceSpan e = default, DeviceSpan f = default, DeviceSpan g = default,
+        int x = 0, int y = 0, int z = 0, int t = 0)
+    {
+        if (!_functions.TryGetValue(name, out var function))
+        {
+            function = _gpu.Lookup(name);
+            _functions.Add(name, function);
+        }
+
+        _gpu.Enqueue(function, (uint)blocks, 1, new Step
+        {
+            A = a.Address, B = b.Address, C = c.Address, D = d.Address, E = e.Address, F = f.Address,
+            G = g.Address, X = x, Y = y, Z = z, T = t,
+        });
+    }
+
+    private void Project(string name, DeviceSpan input, DeviceSpan output)
+    {
+        var matrix = _matrices[name];
+        bool experts = matrix.Experts > 1;
+        int split = matrix.N == Vocab ? 1 : matrix.K <= 512 ? 4 : 8;
+        _gpu.Project(matrix, input, output, _rotated, _partial, split, experts ? _expertIds : default, experts ? 8 : 1);
+    }
+
+    private void Linear(string name, DeviceSpan input, DeviceSpan output, int k, int n, int type, int act = 0)
+        => Run("linear", (n + 7) / 8, input, _weights[name], output, x: k, y: n, z: type, t: act);
+
+    private void Mix(string p, bool inject = true)
+    {
+        Run("grouped_norm", 4, _residual, _weights[p + "hc_norm.weight"], _normalized, x: 2048);
+        Linear(p + "input_mix_weight_down.weight", _normalized, _low, 8192, 256, 7, 1);
+        Linear(p + "input_mix_weight_up.weight", _low, _gate, 256, 8192, 7);
+        Run("mix_streams", 8, _normalized, _gate, _mixed);
+        if (inject)
+        {
+            Linear(p + "block_inject_weight.weight", _normalized, _inject, 8192, 4, 7, 2);
+        }
+    }
+
+    private void Ple()
+    {
+        const string P = "layers.1.ple.";
+        Linear(P + "key_proj.weight", _tableRow, _qkv, 2048, 8192, 0);
+        Linear(P + "value_proj.weight", _tableRow, _result, 2048, 2048, 0);
+        Run("grouped_norm", 4, _qkv, _weights[P + "norm_key.weight"], _normalized, x: 2048);
+        Run("grouped_norm", 4, _residual, _weights[P + "norm_query.weight"], _gate, x: 2048);
+        Run("ple_gate", 4, _normalized, _gate, _result, _qkv);
+        Run("grouped_norm", 4, _qkv, _weights[P + "norm_conv.weight"], _normalized, x: 2048);
+        Run("conv", 32, _normalized, _weights[P + "conv1d.weight"], _pleHistory, _residual, _qkv, x: _position, y: 3);
+    }
+
+    private void Delta(string p, int i)
+    {
+        Project(p + "in_proj_qkv", _mixed, _qkv);
+        Project(p + "in_proj_z", _mixed, _z);
+        Linear(p + "in_proj_a.weight", _mixed, _a, 2048, 32, 5);
+        Linear(p + "in_proj_b.weight", _mixed, _b, 2048, 32, 5);
+        Run("conv", 32, _qkv, _weights[p + "conv1d.weight"], _history[i], _gate, x: _position, y: 1);
+        Run("delta_prepare", 32, _gate, _a, _b, _weights[p + "dt_bias"], _weights[p + "A_log"]);
+        Run("delta_update", 512, _gate, _a, _b, _state[i], _values, x: _position);
+        Run("grouped_norm", 32, _values, _weights[p + "norm.weight"], _normalized, _z, x: 128, y: 1);
+        Project(p + "out_proj", _normalized, _result);
+    }
+
+    private void Attention(string p, int i)
+    {
+        Project(p + "q_proj", _mixed, _qkv);
+        Project(p + "k_proj", _mixed, _a);
+        Project(p + "v_proj", _mixed, _b);
+        Run("attention_prepare", 18, _qkv, _a, _b, _weights[p + "q_norm.weight"], _weights[p + "k_norm.weight"],
+            _history[i], _state[i], x: _position);
+        Run("attention", 16, _qkv, _history[i], _state[i], _values, x: _position);
+        Project(p + "o_proj", _values, _result);
+    }
+
+    private void FeedForward(string p)
+    {
+        Linear(p + "gate.weight", _mixed, _expertGates, 2048, 256, 0);
+        Run("route", 1, _expertGates, _expertIds, _expertWeights);
+        Project(p + "experts.gate_up_proj", _mixed, _gateUp);
+        Run("gate_up", 16, _gateUp, _active);
+        Project(p + "experts.down_proj", _active, _expertOut);
+        Project(p + "shared_expert.gate_proj", _mixed, _sharedGate);
+        Project(p + "shared_expert.up_proj", _mixed, _sharedUp);
+        Run("gate_up", 2, _sharedGate, _sharedUp, _shared);
+        Project(p + "shared_expert.down_proj", _shared, _sharedOut);
+        Linear(p + "shared_expert_gate.weight", _mixed, _sharedWeight, 2048, 1, 5);
+        Run("combine_experts", 8, _expertOut, _expertWeights, _sharedOut, _sharedWeight, _result);
+    }
+
+    internal void Reset()
+    {
+        _position = 0;
+        _previous = _last = Eos;
+    }
+
+    internal void Forward(int token, Span<float> logits)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)token, (uint)Vocab);
+        if (_position >= Capacity || (!logits.IsEmpty && logits.Length != Vocab))
+        {
+            throw new ArgumentException("Qwen4 position or output extent out of range.");
+        }
+
+        Gather(token);
+        Run("embed", 8, _weights["embed_tokens.weight"], _residual, x: token);
+        for (int i = 0; i < 40; ++i)
+        {
+            string layer = $"layers.{i}.";
+            if (i == 1)
+            {
+                Ple();
+            }
+
+            Mix(layer + "attn_hyper_connection.");
+            if ((i % 4) == 3)
+            {
+                Attention(layer + "self_attn.", i);
+            }
+            else
+            {
+                Delta(layer + "linear_attn.", i);
+            }
+
+            Run("inject", 32, _residual, _inject, _result);
+            Mix(layer + "mlp_hyper_connection.");
+            FeedForward(layer + "mlp.");
+            Run("inject", 32, _residual, _inject, _result);
+        }
+
+        if (!logits.IsEmpty)
+        {
+            Mix("hyper_connection_mixer.", false);
+            Project("lm_head", _mixed, _logits);
+            _gpu.Download(_logits, logits);
+        }
+
+        ++_position;
+        _previous = _last;
+        _last = token;
+    }
+
+    public void Dispose()
+    {
+        _table.Dispose();
+        _gpu.Dispose();
+    }
+}

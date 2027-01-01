@@ -20,6 +20,12 @@ internal static class Program
             throw new InvalidOperationException("Run the hardware tests through tools/gpu-lease.");
         }
 
+        if (args is ["--generate", var weights, var table])
+        {
+            Generate.Run(weights, table);
+            return;
+        }
+
         using var gpu = new HipSession();
         if (args is ["--ht4", var checkpoint])
         {

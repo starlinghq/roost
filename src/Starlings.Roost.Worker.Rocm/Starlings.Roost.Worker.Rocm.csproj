@@ -6,6 +6,7 @@
   <ItemGroup>
     <ProjectReference Include="../Starlings.Roost.Ops/Starlings.Roost.Ops.csproj" />
     <EmbeddedResource Include="../../kernels/rocm/strix.hip" LogicalName="strix.hip" />
+    <EmbeddedResource Include="../../kernels/rocm/qwen4.hip" LogicalName="qwen4.hip" />
     <InternalsVisibleTo Include="Starlings.Roost.Worker.Rocm.Tests.Rocm" />
   </ItemGroup>
 </Project>
