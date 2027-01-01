@@ -431,39 +431,35 @@ internal sealed partial class Qwen4 : IDisposable
     private void FeedForward(string p)
     {
         Run(Window ? "linear_windowed" : "linear", 32, _mixed, _weights[p + "gate.weight"], _expertGates, y: 256, recurrent: Window);
-        Run("route", 1, _expertGates, _expertIds, _expertWeights);
-        if (!_drafting && _rows > 1)
+        if (Join)
         {
-            Run(UseTiles ? "wmma_plan" : _rows is >= 5 and <= VerifyRows ? "window_plan" : "bundle", UseTiles ? 1 : (_rows + 31) / 32,
-                _expertIds, _groups, recurrent: true);
-        }
-
-        if (Window && !_drafting && _adapted is null)
-        {
-            var gate = _matrices[p + "experts.gate_up_proj"];
-            var down = _matrices[p + "experts.down_proj"];
-            _gpu.ProjectExperts(gate, down, _mixed, _expertOut, _rotated, _partial, _expertIds, _rows, _groups);
+            // Gate/up scratch is free on the fused path. Hold the shared
+            // rotation there while the other experts use the main scratch.
+            _gpu.VerifyExperts(_rows, _matrices[p + "experts.gate_up_proj"], _matrices[p + "experts.down_proj"],
+                _matrices[p + "shared_expert.gate_proj"], _matrices[p + "shared_expert.up_proj"],
+                _matrices[p + "shared_expert.down_proj"], _weights[p + "shared_expert_gate.weight"],
+                _mixed, _expertGates, _expertIds, _expertWeights, _sharedWeight, _groups,
+                _rotated, _gateUp, _partial, _expertOut, _sharedOut);
         }
         else
         {
+            Run("route", 1, _expertGates, _expertIds, _expertWeights);
+            if (!_drafting && _rows > 1)
+            {
+                Run(UseTiles ? "wmma_plan" : _rows is >= 5 and <= VerifyRows ? "window_plan" : "bundle", UseTiles ? 1 : (_rows + 31) / 32,
+                    _expertIds, _groups, recurrent: true);
+            }
+
             Project(p + "experts.gate_up_proj", _mixed, _gateUp);
             Run("gate_up", 16, _gateUp, _active);
             Project(p + "experts.down_proj", _active, _expertOut);
-        }
-
-        if (Join)
-        {
-            _gpu.ProjectTogether(_mixed, _rotated, _partial, _rows,
-                _matrices[p + "shared_expert.gate_proj"], _sharedGate, _matrices[p + "shared_expert.up_proj"], _sharedUp);
-        }
-        else
-        {
             Project(p + "shared_expert.gate_proj", _mixed, _sharedGate);
             Project(p + "shared_expert.up_proj", _mixed, _sharedUp);
+            Run("gate_up", 2, _sharedGate, _sharedUp, _shared);
+            Project(p + "shared_expert.down_proj", _shared, _sharedOut);
+            Run("small", 1, _mixed, _weights[p + "shared_expert_gate.weight"], _sharedWeight);
         }
-        Run("gate_up", 2, _sharedGate, _sharedUp, _shared);
-        Project(p + "shared_expert.down_proj", _shared, _sharedOut);
-        Run("small", 1, _mixed, _weights[p + "shared_expert_gate.weight"], _sharedWeight);
+
         Run("combine_experts", 8, _expertOut, _expertWeights, _sharedOut, _sharedWeight, _result);
     }
 
