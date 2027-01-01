@@ -157,14 +157,21 @@ extern "C" __global__ void ht4_input(Ht4Params p) {
 }
 
 __device__ inline float pk16(unsigned state) {
-    unsigned w = ((state * 0x8d27u) & 65535u) | ((state * 0xb27bu) << 16);
-#if __has_builtin(__builtin_amdgcn_sad_u8)
-    unsigned x = __builtin_amdgcn_sad_u8(w, 0u, 1024u);
-#else
-    unsigned pairs = (w & 0x00ff00ffu) + ((w >> 8) & 0x00ff00ffu);
-    unsigned x = 1024u + (pairs & 65535u) + (pairs >> 16);
-#endif
-    return float(_Float16(fmaf(float(x), 0.00676727294921875f, -10.3828125f)));
+    // Replicate the low state halfword, multiplying by both factors at once.
+    // 0x6400 is half(1024). Its next 1020 encodings are consecutive integers,
+    // so the byte sum is an exact half operand with no numeric conversion.
+    constexpr unsigned factors = 0xb27b8d27u;
+    unsigned w;
+    asm("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(w) : "v"(state), "s"(factors));
+    unsigned x = __builtin_amdgcn_sad_u8(w, 0u, 0x6400u);
+    _Float16 h = __builtin_bit_cast(_Float16, static_cast<unsigned short>(x));
+    return float(__builtin_fmaf16(h, (_Float16)0.00676727294921875f, (_Float16)-10.3828125f));
+}
+
+// Hardware conformance probe for all 16-bit decoder states.
+extern "C" __global__ void ht4_codebook(float* table) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < 65536) table[i] = pk16(i);
 }
 
 // One workgroup reads 128 consecutive output rows. Each 32-lane group loads

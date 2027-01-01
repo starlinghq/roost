@@ -321,7 +321,8 @@ internal sealed partial class Qwen4 : IDisposable
         Run("grouped_norm", 4, _residual, _weights[p + "hc_norm.weight"], _normalized, x: 2048);
         Run(UseTiles ? "wmma_down" : "mix_down", UseTiles ? (inject ? 3 : 2) : (inject ? 33 : 32), _normalized, _weights[p + "input_mix_weight_down.weight"], _low,
             inject ? _weights[p + "block_inject_weight.weight"] : default, _inject);
-        Run(UseTiles ? "wmma_up" : "mix_up", UseTiles ? 64 : 1024, _low, _weights[p + "input_mix_weight_up.weight"], _gate);
+        Run(_rows == 4 ? "mix_up4" : UseTiles ? "wmma_up" : "mix_up", UseTiles ? 64 : 1024,
+            _low, _weights[p + "input_mix_weight_up.weight"], _gate, recurrent: _rows == 4);
         Run("mix_streams", 8, _normalized, _gate, _mixed);
     }
 
