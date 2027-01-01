@@ -528,3 +528,5 @@ under the NVIDIA CUDA EULA, linked dynamically and not part of the kernel assets
 ## HGN1 interoperability reference
 
 The [1bit-MONSTER/engine converter](https://github.com/1bit-MONSTER/engine/blob/a2330baa44f451d309ca0e8f1ffcfaf2efb3258b/tools/hgn_to_gguf.py) at `a2330baa44f451d309ca0e8f1ffcfaf2efb3258b` (Apache License 2.0, text above) documents the pk16 format used for interoperability. Roost implements the reader and GPU operations independently. No converter code or weights are distributed here.
+
+The Qwen4 architecture references in `PROVENANCE.md` are Hugging Face Transformers (Apache-2.0) and llama.cpp (MIT). No upstream implementation or model weights are included. Users supply their own compatible model files.

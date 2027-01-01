@@ -55,7 +55,8 @@ internal sealed unsafe partial class HipSession : IDisposable
     {
         const string Resource = "strix.hip";
         using var source = new StreamReader(typeof(HipSession).Assembly.GetManifestResourceStream(Resource)!);
-        CheckCompiler(CreateProgram(out nint program, source.ReadToEnd(), Resource, 0, 0, 0));
+        using var model = new StreamReader(typeof(HipSession).Assembly.GetManifestResourceStream("qwen4.hip")!);
+        CheckCompiler(CreateProgram(out nint program, source.ReadToEnd() + "\n" + model.ReadToEnd(), Resource, 0, 0, 0));
         try
         {
             fixed (byte* arch = "--gpu-architecture=gfx1151"u8, standard = "-std=c++17"u8)
@@ -90,7 +91,7 @@ internal sealed unsafe partial class HipSession : IDisposable
         }
     }
 
-    private nint Lookup(string name)
+    internal nint Lookup(string name)
     {
         Check(Function(out nint function, _module, name));
         return function;
@@ -164,7 +165,7 @@ internal sealed unsafe partial class HipSession : IDisposable
         Check(Synchronize(_stream));
     }
 
-    private void Enqueue<T>(nint function, uint gridX, uint gridY, T args, uint gridZ = 1) where T : unmanaged
+    internal void Enqueue<T>(nint function, uint gridX, uint gridY, T args, uint gridZ = 1) where T : unmanaged
     {
         void* parameter = &args;
         Check(Launch(function, gridX, gridY, gridZ, 256, 1, 1, 0, _stream, &parameter, null));

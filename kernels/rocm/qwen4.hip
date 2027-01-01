@@ -1,0 +1,286 @@
+// One-token Qwen4 HT4 decode path for gfx1151. All intermediate activations are fp32.
+// This internal launch packet is private to the Roost HIP worker.
+struct Step {
+    float *a, *b, *c, *d, *e, *f, *g, *h, *i, *j;
+    unsigned x, y, z, t;
+};
+static_assert(sizeof(Step) == 96);
+
+__device__ inline float sigmoid(float v) { return 1.f / (1.f + expf(-v)); }
+__device__ inline float silu(float v) { return v * sigmoid(v); }
+__device__ inline unsigned ix() { return blockIdx.x * blockDim.x + threadIdx.x; }
+__device__ inline float bf(const float* ptr, unsigned i) { return load_value<3>(ptr, i); }
+
+__device__ inline float block_sum(float value, float* s) {
+    unsigned lane = threadIdx.x;
+    float sum = wave_sum(value);
+    if ((lane & 31) == 0) s[lane >> 5] = sum;
+    __syncthreads();
+    if (lane < 32) {
+        float total = wave_sum(lane < 8 ? s[lane] : 0.f);
+        if (!lane) s[0] = total;
+    }
+    __syncthreads();
+    float result = s[0];
+    __syncthreads();
+    return result;
+}
+
+// 16-value fp32 codebook, two adjacent codes per byte and one fp16 scale per 32 values.
+__device__ inline float q4c(const float* w, unsigned i, unsigned elements) {
+    auto codes = reinterpret_cast<const unsigned char*>(w + 16);
+    auto scales = reinterpret_cast<const _Float16*>(codes + elements/2);
+    return w[(codes[i/2] >> ((i & 1)*4)) & 15] * float(scales[i/32]);
+}
+
+extern "C" __global__ void embed(Step p) {
+    unsigned j = ix();
+    float v = q4c(p.a, p.x*2048 + j, 248320*2048);
+    #pragma unroll
+    for (unsigned s = 0; s < 4; ++s) p.b[s*2048 + j] = v;
+}
+
+// One wave per output. Storage 7 stores quantized bytes followed by a scale and offset per 64.
+template<unsigned Kind>
+__device__ inline void linear_row(Step p) {
+    unsigned row = blockIdx.x*8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= p.y) return;
+    float sum = 0.f;
+    if constexpr (Kind == 7) {
+        const unsigned char* w = reinterpret_cast<const unsigned char*>(p.b) + row*(p.x + p.x/16);
+        const _Float16* dm = reinterpret_cast<const _Float16*>(w + p.x);
+        for (unsigned start = 0; start < p.x; start += 64) {
+            unsigned j = start + 2*lane;
+            float m = dm[start/32 + 1], d = dm[start/32];
+            sum = fmaf(p.a[j], fmaf(float(w[j]), d, m), sum);
+            sum = fmaf(p.a[j+1], fmaf(float(w[j+1]), d, m), sum);
+        }
+    } else {
+        for (unsigned j = lane; j < p.x; j += 32) {
+            unsigned i = row*p.x + j;
+            float weight = Kind == 5 ? q4c(p.b, i, p.x*p.y) : bf(p.b, i);
+            sum = fmaf(p.a[j], weight, sum);
+        }
+    }
+    sum = wave_sum(sum);
+    if (!lane) p.c[row] = p.t == 1 ? silu(sum * 0.25f) : p.t == 2 ? sum * 0.25f : sum;
+}
+
+extern "C" __global__ void linear(Step p) {
+    if (p.z == 7) linear_row<7>(p);
+    else if (p.z == 5) linear_row<5>(p);
+    else linear_row<0>(p);
+}
+
+// Groups are the four residual streams, the attention heads or the GDN value heads.
+extern "C" __global__ void grouped_norm(Step p) {
+    __shared__ float s[8];
+    unsigned off = blockIdx.x * p.x;
+    float ss = 0;
+    for (unsigned j = threadIdx.x; j < p.x; j += 256) {
+        float v = p.a[off+j];
+        ss += v*v;
+    }
+    float inv = rsqrtf(block_sum(ss, s) / p.x + 1e-6f);
+    for (unsigned j = threadIdx.x; j < p.x; j += 256) {
+        unsigned i = off + j;
+        float value = p.a[i] * inv * (bf(p.b, p.y ? j : i) + (p.d ? 0.f : 1.f));
+        p.c[i] = p.d ? value*sigmoid(p.d[i]) : value;
+    }
+}
+
+extern "C" __global__ void mix_streams(Step p) {
+    unsigned col = ix();
+    float sum = 0;
+    #pragma unroll
+    for (unsigned j = col; j < 8192; j += 2048) sum += p.a[j] * sigmoid(p.b[j]);
+    p.c[col] = sum * 0.25f;
+}
+
+extern "C" __global__ void inject(Step p) {
+    unsigned i = ix();
+    p.a[i] += 2.f * sigmoid(p.b[i/2048]) * p.c[i%2048];
+}
+
+extern "C" __global__ void ple_gate(Step p) {
+    __shared__ float s[8];
+    unsigned start = blockIdx.x*2048;
+    float dot = 0;
+    for (unsigned j = threadIdx.x; j < 2048; j += 256) dot += p.a[start+j] * p.b[start+j];
+    dot = block_sum(dot, s) * 0.02209708691207961f;
+    float gate = sigmoid(copysignf(sqrtf(fmaxf(fabsf(dot), 1e-6f)), dot));
+    for (unsigned j = threadIdx.x; j < 2048; j += 256) p.d[start+j] = gate * p.c[j];
+}
+
+// Temporal convolution. One 3-entry ring per dilation phase per channel.
+// At position zero the whole history is logically zero, including after a sequence reset.
+extern "C" __global__ void conv(Step p) {
+    unsigned col = ix(), dil = p.y;
+    unsigned phase = p.x % dil, now = p.x / dil;
+    float sum = p.a[col] * bf(p.b, col*4 + 3);
+    #pragma unroll
+    for (unsigned lag = 1; lag <= 3; lag++) {
+        unsigned row = phase*3 + (now + 3 - lag)%3;
+        if (now >= lag) sum += p.c[row*8192 + col] * bf(p.b, col*4 + 3 - lag);
+    }
+    p.c[(phase*3 + now%3)*8192 + col] = p.a[col];
+    if (p.e) p.d[col] += p.e[col] + silu(sum);
+    else p.d[col] = silu(sum);
+}
+
+// DeltaNet uses 16 QK heads, with two consecutive value heads sharing each QK head.
+extern "C" __global__ void delta_prepare(Step p) {
+    __shared__ float s[8];
+    unsigned head = blockIdx.x, i = threadIdx.x;
+    float x = i < 128 ? p.a[128*head+i] : 0.f;
+    float inv = rsqrtf(block_sum(x*x, s) + 1e-6f);
+    if (i < 128) p.a[128*head+i] = x * inv * (head < 16 ? 0.08838834764831844f : 1.f);
+    if (!i) {
+        float a = p.b[head] + bf(p.d, head);
+        float dt = fmaxf(a, 0.f) + log1pf(expf(-fabsf(a)));
+        p.b[head] = expf(-expf(bf(p.e, head))*dt);
+        p.c[head] = sigmoid(p.c[head]);
+    }
+}
+
+// One wave maintains a column of the recurrent matrix. The first token resets state.
+extern "C" __global__ void delta_update(Step p) {
+    unsigned lane = threadIdx.x & 31, row = blockIdx.x*8 + (threadIdx.x >> 5);
+    unsigned head = row/128, qk = (head/2)*128;
+    float decay = p.b[head], beta = p.c[head];
+    float sum = 0, prev[4], k[4];
+    #pragma unroll
+    for (unsigned r = 0; r < 4; ++r) {
+        unsigned t = lane + r*32;
+        prev[r] = p.x ? p.d[row*128+t]*decay : 0.f;
+        k[r] = p.a[qk+2048+t];
+        sum += prev[r]*k[r];
+    }
+    sum = __shfl(wave_sum(sum), 0, 32);
+    float delta = (p.a[4096+row]-sum)*beta;
+    float dot = 0;
+    #pragma unroll
+    for (unsigned r = 0; r < 4; ++r) {
+        unsigned t = lane + r*32;
+        float value = prev[r] + delta*k[r];
+        p.d[row*128+t] = value;
+        dot += value*p.a[qk+t];
+    }
+    dot = wave_sum(dot);
+    if (!lane) p.e[row] = dot;
+}
+
+// Query and gate are interleaved by head. Rotate the first quarter of each 256-wide head.
+extern "C" __global__ void attention_prepare(Step p) {
+    unsigned head = blockIdx.x, i = threadIdx.x;
+    bool query = head < 16;
+    float* src = query ? p.a + 512*head : p.b + 256*(head-16);
+    const float* gamma = query ? p.d : p.e;
+    __shared__ float s[8], data[256];
+    float v = src[i];
+    float inv = rsqrtf(block_sum(v*v, s) / 256.f + 1e-6f);
+    float q = v * inv * (1.f + bf(gamma, i));
+    data[i] = q;
+    __syncthreads();
+    if (i < 64) {
+        float angle = float(p.x)*powf(1e7f, -float(i & 31)/32.f);
+        q = cosf(angle)*q + (i < 32 ? -1.f : 1.f)*sinf(angle)*data[i ^ 32];
+    }
+    if (query) src[i] = q;
+    else {
+        unsigned j = (head-16)*256 + i;
+        p.f[p.x*512+j] = q;
+        p.g[p.x*512+j] = p.c[j];
+    }
+}
+
+// Dense reference for short sequences below the sparse selection budget.
+extern "C" __global__ void attention(Step p) {
+    __shared__ float scores[2048], sums[8];
+    unsigned head = blockIdx.x, col = threadIdx.x, lane = col & 31;
+    const float* q = p.a + head*512;
+    unsigned base = (head / 8)*256;
+    for (unsigned pos = col/32; pos <= p.x; pos += 8) {
+        float dot = 0;
+        #pragma unroll
+        for (unsigned i = lane; i < 256; i += 32) dot += q[i]*p.b[pos*512 + base + i];
+        dot = wave_sum(dot);
+        if (!lane) scores[pos] = dot * 0.0625f;
+    }
+    __syncthreads();
+    float maximum = -__builtin_inff();
+    for (unsigned pos = col; pos <= p.x; pos += 256) maximum = fmaxf(maximum, scores[pos]);
+    for (int j = 16; j; j >>= 1) maximum = fmaxf(maximum, __shfl_down(maximum,j,32));
+    if (!lane) sums[col/32] = maximum;
+    __syncthreads();
+    if (col < 32) {
+        float z = col < 8 ? sums[col] : -__builtin_inff();
+        for (int j = 16; j; j >>= 1) z = fmaxf(z, __shfl_down(z,j,32));
+        if (!col) sums[0] = z;
+    }
+    __syncthreads();
+    maximum = sums[0];
+    __syncthreads();
+    float denom = 0;
+    for (unsigned pos = col; pos <= p.x; pos += 256) {
+        float z = expf(scores[pos] - maximum);
+        scores[pos] = z;
+        denom += z;
+    }
+    denom = block_sum(denom, sums);
+    float result = 0;
+    for (unsigned pos = 0; pos <= p.x; ++pos) result += scores[pos]*p.c[pos*512 + base + col];
+    p.d[head*256+col] = result/denom*sigmoid(q[256+col]);
+}
+
+// Deterministic top eight, lower expert ID breaking equal logits.
+extern "C" __global__ void route(Step p) {
+    __shared__ float score[256];
+    __shared__ unsigned index[256];
+    unsigned id = threadIdx.x;
+    float value = p.a[id];
+    for (unsigned r = 0; r < 8; ++r) {
+        score[id] = value;
+        index[id] = id;
+        __syncthreads();
+        for (unsigned stride = 128; stride; stride >>= 1) {
+            if (id < stride && (score[id+stride] > score[id] ||
+                (score[id+stride] == score[id] && index[id+stride] < index[id]))) {
+                score[id] = score[id+stride];
+                index[id] = index[id+stride];
+            }
+            __syncthreads();
+        }
+        unsigned winner = index[0];
+        if (!id) reinterpret_cast<int*>(p.b)[r] = winner;
+        if (id == winner) value = -__builtin_inff();
+        __syncthreads();
+    }
+    if (!id) {
+        const int* ids = reinterpret_cast<const int*>(p.b);
+        float denom = 0;
+        for (int i=0; i<8; ++i) {
+            float v = expf(p.a[ids[i]]-p.a[ids[0]]);
+            p.c[i] = v;
+            denom += v;
+        }
+        for (int i=0; i<8; ++i) p.c[i] /= denom;
+    }
+}
+
+extern "C" __global__ void gate_up(Step p) {
+    unsigned i = ix();
+    if (p.c) p.c[i] = silu(p.a[i]) * p.b[i];
+    else {
+        unsigned src = (i / 512)*1024 + (i % 512);
+        p.b[i] = silu(p.a[src])*p.a[src+512];
+    }
+}
+
+extern "C" __global__ void combine_experts(Step p) {
+    unsigned i = ix();
+    float sum = p.c[i]*sigmoid(*p.d);
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) sum += p.a[j*2048 + i]*p.b[j];
+    p.e[i] = sum;
+}
