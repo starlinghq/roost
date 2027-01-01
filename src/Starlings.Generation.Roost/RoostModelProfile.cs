@@ -17,6 +17,12 @@ public sealed record RoostModelProfile
     /// <summary>The model id reported in responses and accepted in <c>ChatOptions.ModelId</c>.</summary>
     public required string ModelId { get; init; }
 
+    /// <summary>
+    /// Additional model IDs in worker slot order, one per resident LoRA selection. Both ends must use the
+    /// same immutable table for the lifetime of the worker. Bind the table to the worker handshake digest.
+    /// </summary>
+    public ImmutableArray<string> ResidentLoraModels { get; init; } = [];
+
     /// <summary>The model's tokenizer.</summary>
     public required Tokenizer Tokenizer { get; init; }
 
@@ -98,6 +104,13 @@ public sealed record RoostModelProfile
     public void Validate()
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(ModelId);
+        if (ResidentLoraModels.IsDefault || ResidentLoraModels.Any(string.IsNullOrWhiteSpace)
+            || ResidentLoraModels.Contains(ModelId, StringComparer.Ordinal)
+            || ResidentLoraModels.Distinct(StringComparer.Ordinal).Count() != ResidentLoraModels.Length)
+        {
+            throw new ArgumentException("Expected distinct nonempty model IDs for resident adapters.", nameof(ResidentLoraModels));
+        }
+
         ArgumentNullException.ThrowIfNull(Tokenizer);
         ArgumentNullException.ThrowIfNull(ChatTemplate);
         if (StopTokenIds.IsDefault)

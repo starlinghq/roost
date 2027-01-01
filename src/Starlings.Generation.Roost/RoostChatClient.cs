@@ -208,8 +208,9 @@ public sealed class RoostChatClient : IChatClient, IAsyncDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         // Validate before anything is enumerated, so a refused option throws at the call.
-        var prepared = ChatRequestBuilder.Build(messages, options, _options.Model, _options.StopMatcherFactory, _options.DefaultMaxOutputTokens, _options.Worker.Sampler, _options.Grammar);
-        return StreamChatAsync(prepared, cancellationToken);
+        var (effective, slot) = ResolveAdapter(options);
+        var prepared = ChatRequestBuilder.Build(messages, effective, _options.Model, _options.StopMatcherFactory, _options.DefaultMaxOutputTokens, _options.Worker.Sampler, _options.Grammar);
+        return StreamChatAsync(prepared, slot, cancellationToken);
     }
 
     /// <summary>
@@ -226,8 +227,9 @@ public sealed class RoostChatClient : IChatClient, IAsyncDisposable
     public IAsyncEnumerable<ChatResponseUpdate> GetStreamingCompletionAsync(string prompt, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        var prepared = ChatRequestBuilder.BuildRaw(prompt, options, _options.Model.ModelId, _options.StopMatcherFactory, _options.DefaultMaxOutputTokens, _options.Worker.Sampler, _options.Grammar);
-        return StreamAsync(prepared.Prompt, "prompt", prepared.StopSequences, prepared.StopMatcher, prepared.MaxOutputTokens, prepared.Sampling, null, cancellationToken);
+        var (effective, slot) = ResolveAdapter(options);
+        var prepared = ChatRequestBuilder.BuildRaw(prompt, effective, _options.Model.ModelId, _options.StopMatcherFactory, _options.DefaultMaxOutputTokens, _options.Worker.Sampler, _options.Grammar);
+        return StreamAsync(prepared.Prompt, "prompt", prepared.StopSequences, prepared.StopMatcher, prepared.MaxOutputTokens, prepared.Sampling, null, slot, cancellationToken);
     }
 
     /// <summary>Completes a raw text prompt; see <see cref="GetStreamingCompletionAsync"/>.</summary>
@@ -286,19 +288,32 @@ public sealed class RoostChatClient : IChatClient, IAsyncDisposable
     /// <summary>Stops the worker; blocks until it has exited. Prefer <see cref="DisposeAsync"/>.</summary>
     public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
 
-    private async IAsyncEnumerable<ChatResponseUpdate> StreamChatAsync(PreparedChat prepared, [EnumeratorCancellation] CancellationToken cancellationToken)
+    private (ChatOptions? Options, int Slot) ResolveAdapter(ChatOptions? options)
+    {
+        if (options?.ModelId is { } id && _options.Model.ResidentLoraModels.IndexOf(id) is >= 0 and var slot)
+        {
+            var effective = options.Clone();
+            effective.ModelId = _options.Model.ModelId;
+            return (effective, slot);
+        }
+
+        // Unknown IDs still go through the ordinary model validation and fail before submission.
+        return (options, -1);
+    }
+
+    private async IAsyncEnumerable<ChatResponseUpdate> StreamChatAsync(PreparedChat prepared, int slot, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var model = _options.Model;
         var prompt = Render(model.ChatTemplate, prepared);
         var parser = RoostOutputParser.Create(prepared.EnableThinking, model.EffectiveReasoningFormat, prepared.Tools, model.EffectiveToolCallFormat);
-        await foreach (var update in StreamAsync(prompt, "messages", prepared.StopSequences, prepared.StopMatcher, prepared.MaxOutputTokens, prepared.Sampling, parser, cancellationToken).ConfigureAwait(false))
+        await foreach (var update in StreamAsync(prompt, "messages", prepared.StopSequences, prepared.StopMatcher, prepared.MaxOutputTokens, prepared.Sampling, parser, slot, cancellationToken).ConfigureAwait(false))
         {
             yield return update;
         }
     }
 
-    private async IAsyncEnumerable<ChatResponseUpdate> StreamAsync(string prompt, string promptParam, IReadOnlyList<string> stopSequences, IStopMatcher matcher, int maxOutputTokens, SamplingParameters sampling, RoostOutputParser? parser, [EnumeratorCancellation] CancellationToken cancellationToken)
+    private async IAsyncEnumerable<ChatResponseUpdate> StreamAsync(string prompt, string promptParam, IReadOnlyList<string> stopSequences, IStopMatcher matcher, int maxOutputTokens, SamplingParameters sampling, RoostOutputParser? parser, int slot, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         long started = Stopwatch.GetTimestamp();
@@ -318,10 +333,12 @@ public sealed class RoostChatClient : IChatClient, IAsyncDisposable
                 promptParam));
         }
 
+        string modelId = slot < 0 ? model.ModelId : model.ResidentLoraModels[slot];
         var id = new RequestId((ulong)Interlocked.Increment(ref _nextId));
         var request = new Request
         {
             Id = id,
+            Lora = new LoraHandle((ulong)(slot + 1)),
             PromptTokenIds = [.. ids],
             Sampling = sampling with
             {
@@ -372,7 +389,7 @@ public sealed class RoostChatClient : IChatClient, IAsyncDisposable
                                     : token == openThink ? detokenizer.Flush() + "<think>"
                                     : detokenizer.Push(token);
                                 var match = matcher.Push(textDelta);
-                                if (match.Emit.Length > 0 && Shape(match.Emit, parser, calls, responseId, created, pending) is { } update)
+                                if (match.Emit.Length > 0 && Shape(match.Emit, parser, calls, responseId, created, pending, modelId) is { } update)
                                 {
                                     yield return update;
                                 }
@@ -389,7 +406,7 @@ public sealed class RoostChatClient : IChatClient, IAsyncDisposable
                         case TokenEventKind.Finished:
                             var tail = matcher.Push(detokenizer.Flush());
                             var text = tail.Matched is null ? tail.Emit + matcher.Flush() : tail.Emit;
-                            if (text.Length > 0 && Shape(text, parser, calls, responseId, created, pending) is { } tailUpdate)
+                            if (text.Length > 0 && Shape(text, parser, calls, responseId, created, pending, modelId) is { } tailUpdate)
                             {
                                 yield return tailUpdate;
                             }
@@ -432,7 +449,7 @@ public sealed class RoostChatClient : IChatClient, IAsyncDisposable
             telemetry.End(reason, usage.Prompt, usage.Completion, failure);
         }
 
-        if (parser is not null && Shape(null, parser, calls, responseId, created, pending) is { } last)
+        if (parser is not null && Shape(null, parser, calls, responseId, created, pending, modelId) is { } last)
         {
             yield return last;
         }
@@ -451,7 +468,7 @@ public sealed class RoostChatClient : IChatClient, IAsyncDisposable
         {
             ResponseId = responseId,
             MessageId = responseId,
-            ModelId = model.ModelId,
+            ModelId = modelId,
             CreatedAt = created,
             FinishReason = finish,
             AdditionalProperties = TakeLogprobs(pending),
@@ -463,7 +480,7 @@ public sealed class RoostChatClient : IChatClient, IAsyncDisposable
     /// <see cref="TextContent"/>, <see cref="TextReasoningContent"/> and <see cref="FunctionCallContent"/> (null when there are
     /// none yet). A null <paramref name="text"/> completes the parser. The logprobs gathered since the last update go with it.
     /// </summary>
-    private ChatResponseUpdate? Shape(string? text, RoostOutputParser? parser, StrongBox<int> calls, string responseId, DateTimeOffset created, List<RoostTokenLogprob>? pending)
+    private static ChatResponseUpdate? Shape(string? text, RoostOutputParser? parser, StrongBox<int> calls, string responseId, DateTimeOffset created, List<RoostTokenLogprob>? pending, string modelId)
     {
         List<AIContent> contents;
         if (parser is null)
@@ -494,7 +511,7 @@ public sealed class RoostChatClient : IChatClient, IAsyncDisposable
         {
             ResponseId = responseId,
             MessageId = responseId,
-            ModelId = _options.Model.ModelId,
+            ModelId = modelId,
             CreatedAt = created,
             AdditionalProperties = TakeLogprobs(pending),
         };
