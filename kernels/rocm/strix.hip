@@ -193,7 +193,10 @@ __device__ inline void ht4_part(Ht4Params p) {
     const float* input = p.rotated + (Gate ? Index(blockIdx.z/p.active)*p.k : Index(blockIdx.z)*p.k) + (lane >= 16 ? 8 : 0);
     float acc0 = 0, acc1 = 0;
     for (unsigned t = blockIdx.y; t < tiles; t += p.splits) {
-        unsigned word = weights[Index(t)*(p.bands ? p.bands*8 : pitch)*32];
+        // An ungrouped projection consumes each word once. Grouped prompt
+        // launches can revisit the same expert in other route bundles.
+        const unsigned* src = weights + Index(t)*(p.bands ? p.bands*8 : pitch)*32;
+        unsigned word = p.groups ? *src : __builtin_nontemporal_load(src);
         unsigned previous = __shfl(word, (lane + 31) & 31, 32);
         Index stream = (Index(previous) << 32) | word;
         #pragma unroll
@@ -223,15 +226,25 @@ extern "C" __global__ void ht4_dot(Ht4Params p) {
 
 // Consecutive verification rows reuse each packed word and its eight decoded
 // trellis weights. Keep the two original per-row accumulation chains.
-template<unsigned Rows>
+template<unsigned Rows, bool Joined = false>
 __device__ inline void dense_window(Ht4Params p, unsigned first = 0) {
     unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     unsigned tiles = p.k / 16, row = blockIdx.z * Rows;
     const unsigned* band = p.packed + Index(blockIdx.x-first)*(p.bands ? 1 : tiles)*256 + wave*32 + lane;
     const float* input = p.rotated + Index(row)*p.k + (lane >= 16 ? 8 : 0);
     float lo[Rows] = {}, hi[Rows] = {};
-    for (unsigned t = blockIdx.y; t < tiles; t += p.splits) {
-        unsigned word = band[t*(p.bands ? p.bands : 1)*256];
+    // Joined projections always divide 128 K tiles among eight splits.
+    // Count the generic tail explicitly so a pair of reads can be issued
+    // without assuming that every split has the same number of tiles.
+    unsigned step = Joined ? 8 : p.splits;
+    unsigned iters = Joined ? 16 : (tiles + step-1-blockIdx.y)/step;
+    #pragma unroll 2
+    for (unsigned k = 0; k < iters; ++k) {
+        unsigned t = blockIdx.y + k*step;
+        // With one bundle all rows reuse the decoded word in registers.
+        // Leave the cache available for activations and reductions.
+        const unsigned* src = band + t*(p.bands ? p.bands : 1)*256;
+        unsigned word = gridDim.z == 1 ? __builtin_nontemporal_load(src) : *src;
         unsigned previous = __shfl(word, (lane + 31) & 31, 32);
         Index stream = (Index(previous) << 32) | word;
         #pragma unroll
@@ -315,7 +328,8 @@ __device__ inline void ht4_group(Ht4Params p, unsigned mask) {
     #pragma unroll 2
     for (unsigned k = 0; k < iters; ++k) {
         unsigned t = blockIdx.y + k*p.splits;
-        unsigned word = w[t*pitch*32];
+        const unsigned* src = w + t*pitch*32;
+        unsigned word = Fixed ? __builtin_nontemporal_load(src) : *src;
         unsigned previous = __shfl(word,(lane+31)&31,32);
         Index stream = (Index(previous)<<32)|word;
         #pragma unroll
@@ -423,7 +437,7 @@ __device__ inline void ht4_join(Joint j) {
     j.p.bands = s.n/128;
     j.p.k = 2048;
     j.p.splits = 8;
-    dense_window<Rows>(j.p, s.first/128);
+    dense_window<Rows,true>(j.p, s.first/128);
 }
 
 extern "C" __global__ void ht4_joint2(Joint j) { ht4_join<2>(j); }
