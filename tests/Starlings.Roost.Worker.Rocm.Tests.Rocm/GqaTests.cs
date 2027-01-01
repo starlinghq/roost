@@ -27,7 +27,7 @@ internal static class GqaTests
         var v = Input(Capacity * 512);
         var result = gpu.Allocate(4096 * Rows, DType.F32);
         var ids = gpu.Allocate(513 * Rows, DType.I32);
-        foreach (var (position, rows) in new[] { (0, 1), (64, 4), (256, 1), (512, 4), (1024, 4), (0, 512), (1539, 512), (2039, 64), (12512, 512), (4097, 4), (12000, 1) })
+        foreach (var (position, rows) in new[] { (0, 1), (14, 3), (30, 7), (64, 4), (256, 1), (512, 4), (1024, 4), (0, 512), (1539, 512), (2039, 64), (12512, 512), (4097, 4), (12000, 1) })
         {
             int[] selected = new int[513 * rows];
             for (int r = 0; r < rows; ++r)

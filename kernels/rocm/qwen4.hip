@@ -551,8 +551,27 @@ __device__ inline void grouped_attention(Step p) {
         }
         den[h] = block_sum(denom, sums);
     }
+    unsigned pos = 0;
+    if constexpr (H == 1) {
+        // Fetch a full strip before the dependent accumulation chain.
+        // Each indexed group is four consecutive tokens. Keep the final
+        // partial strip on the scalar path to respect the causal boundary.
+        for (; pos+15 <= end; pos+=16) {
+            float values[16];
+            #pragma unroll
+            for (unsigned j = 0; j < 16; j += 4) {
+                unsigned start = source_token(p,pos+j)*512 + base + col;
+                #pragma unroll
+                for (unsigned r = 0; r < 4; ++r)
+                    values[j+r] = p.c[start+r*512];
+            }
+            #pragma unroll
+            for (unsigned j = 0; j < 16; ++j)
+                result[0] += scores[0][pos+j]*values[j];
+        }
+    }
     #pragma unroll 4
-    for (unsigned pos = 0; pos <= end; ++pos) {
+    for (; pos <= end; ++pos) {
         float value = p.c[source_token(p,pos)*512 + base + col];
         #pragma unroll
         for (unsigned h=0; h<H; ++h) result[h] += scores[h][pos]*value;
