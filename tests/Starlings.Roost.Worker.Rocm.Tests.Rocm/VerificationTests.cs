@@ -80,5 +80,46 @@ internal static class VerificationTests
         }
 
         Console.WriteLine($"PASS: {generated.Count} adaptive tokens match serial greedy decoding.");
+
+        model.Reset(speculate: true);
+        model.Forward(prompt, single);
+        first = 760;
+        int offset = 0;
+        while (offset < generated.Count)
+        {
+            model.QueueDraft(first);
+            int width = Math.Min(inputs.Length, generated.Count - offset);
+            int accepted = model.GreedyStep(first, inputs.AsSpan(0, width), out _);
+            for (int i = 0; i < accepted; ++i)
+            {
+                if (inputs[i] != generated[offset++])
+                {
+                    throw new InvalidDataException("Queued proposal changed the verified sequence.");
+                }
+            }
+
+            first = inputs[accepted - 1];
+        }
+
+        // Simulate cancellation with a proposal in flight, then a limit
+        // shortened to a single position after the next proposal was queued.
+        model.QueueDraft(first);
+        model.Reset(speculate: true);
+        model.Forward(prompt, single);
+        model.QueueDraft(760);
+        if (model.GreedyStep(760, inputs.AsSpan(0, 1), out int drafted) != 1
+            || drafted != 0 || inputs[0] != generated[0])
+        {
+            throw new InvalidDataException("Unexpected queued proposal at the token limit.");
+        }
+
+        model.QueueDraft(inputs[0]);
+        model.DisableDrafting();
+        if (model.Greedy(inputs.AsSpan(0, 1)) != generated[1])
+        {
+            throw new InvalidDataException("Disabling a pending proposal changed the next token.");
+        }
+
+        Console.WriteLine("PASS: Queued greedy proposals, cancellation and limit handling.");
     }
 }

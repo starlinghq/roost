@@ -28,6 +28,8 @@ With the v2 draft enabled, greedy decoding verifies up to seven inputs per step.
 
 Seven rows leave at most six unaccepted inputs in the sixteen-entry convolution ring, preserving all three history positions needed at the next step. The worker retains one DeltaNet matrix per layer plus two alternating buffers of compact updates when drafting. The hardware `--mtp-check` harness compares forced acceptance lengths against serial distributions and checks adaptive greedy tokens against serial argmax.
 
+The greedy worker can queue the next proposal as it returns an accepted window. Only the draft block advances during this overlap. The next verification consumes the proposal after validating the sequence, position and input token. The worker skips this work at accepted stops and when the token budget or context cannot hold two more positions. A reset discards the queued result.
+
 ## Short DeltaNet windows
 
 The base verifier reads earlier inputs within its window directly from the QKV projection. Only predecessors before the window come from the convolution ring. The seven input positions and three predecessors occupy distinct slots. This permits independent work per row while the decay and beta projections run in other blocks of the same grid.
