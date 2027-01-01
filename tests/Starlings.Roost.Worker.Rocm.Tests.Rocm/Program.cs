@@ -5,14 +5,28 @@ namespace Starlings.Roost.Worker.Rocm.Tests;
 
 internal static class Program
 {
-    private static void Main()
+    private static void Main(string[] args)
     {
+        if (args is ["--verify", var path])
+        {
+            using var file = new HgnFile(path);
+            file.Verify();
+            Console.WriteLine($"PASS: {file.Count} HGN1 tensors verified.");
+            return;
+        }
+
         if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ROOST_GPU_LEASE")))
         {
             throw new InvalidOperationException("Run the hardware tests through tools/gpu-lease.");
         }
 
         using var gpu = new HipSession();
+        if (args is ["--ht4", var checkpoint])
+        {
+            Ht4Tests.Run(gpu, checkpoint);
+            return;
+        }
+
         Console.WriteLine($"gfx1151 GPU: {gpu.DeviceName}");
         int total = 0;
         foreach (var type in new[] { DType.F32, DType.F16, DType.BF16 })

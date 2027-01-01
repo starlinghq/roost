@@ -1,0 +1,22 @@
+gfx1151 GPU: AMD Radeon 8060S Graphics, 1687 tensors, pk16 table digest verified
+layers.0.linear_attn.in_proj_qkv splits=1 compared=640 relativeL2=4.4583E-007 maxOverRms=1.7953E-006
+layers.0.linear_attn.in_proj_qkv splits=3 compared=640 relativeL2=2.6539E-007 maxOverRms=8.6445E-007
+layers.0.linear_attn.in_proj_qkv splits=8 compared=640 relativeL2=1.9511E-007 maxOverRms=6.7754E-007
+layers.0.linear_attn.out_proj splits=1 compared=640 relativeL2=5.8627E-007 maxOverRms=2.6112E-006
+layers.0.linear_attn.out_proj splits=3 compared=640 relativeL2=3.4298E-007 maxOverRms=1.3534E-006
+layers.0.linear_attn.out_proj splits=8 compared=640 relativeL2=2.3936E-007 maxOverRms=9.8384E-007
+layers.3.self_attn.indexer.index_qk_proj splits=1 compared=512 relativeL2=4.1939E-007 maxOverRms=1.8425E-006
+layers.3.self_attn.indexer.index_qk_proj splits=3 compared=512 relativeL2=2.5807E-007 maxOverRms=1.8112E-006
+layers.3.self_attn.indexer.index_qk_proj splits=8 compared=512 relativeL2=1.8989E-007 maxOverRms=8.8275E-007
+layers.0.mlp.shared_expert.gate_proj splits=1 compared=512 relativeL2=4.7837E-007 maxOverRms=2.0397E-006
+layers.0.mlp.shared_expert.gate_proj splits=3 compared=512 relativeL2=2.9478E-007 maxOverRms=1.1205E-006
+layers.0.mlp.shared_expert.gate_proj splits=8 compared=512 relativeL2=2.0443E-007 maxOverRms=7.6315E-007
+layers.0.mlp.experts.gate_up_proj splits=1 compared=2560 relativeL2=4.2151E-007 maxOverRms=1.4242E-006
+layers.0.mlp.experts.gate_up_proj splits=3 compared=2560 relativeL2=2.6580E-007 maxOverRms=1.1195E-006
+layers.0.mlp.experts.gate_up_proj splits=8 compared=2560 relativeL2=1.9601E-007 maxOverRms=6.4719E-007
+layers.0.mlp.experts.down_proj splits=1 compared=2560 relativeL2=2.3987E-007 maxOverRms=1.1670E-006
+layers.0.mlp.experts.down_proj splits=3 compared=2560 relativeL2=1.7533E-007 maxOverRms=8.5445E-007
+layers.0.mlp.experts.down_proj splits=8 compared=2560 relativeL2=1.5236E-007 maxOverRms=5.9698E-007
+lm_head splits=1 compared=640 relativeL2=4.2305E-007 maxOverRms=1.5974E-006
+lm_head splits=3 compared=640 relativeL2=2.9368E-007 maxOverRms=1.1270E-006
+lm_head splits=8 compared=640 relativeL2=2.0528E-007 maxOverRms=7.9257E-007

@@ -40,6 +40,9 @@ internal sealed unsafe partial class HipSession : IDisposable
             _module = Build();
             _shrink = Lookup("lora_shrink");
             _expand = Lookup("lora_expand");
+            _htIn = Lookup("ht4_input");
+            _htDot = Lookup("ht4_dot");
+            _htOut = Lookup("ht4_output");
         }
         catch
         {
@@ -105,6 +108,7 @@ internal sealed unsafe partial class HipSession : IDisposable
 
     private static nuint Width(DType dtype) => dtype switch
     {
+        DType.U8 => 1,
         DType.F16 or DType.BF16 => 2,
         DType.F32 or DType.I32 => 4,
         _ => throw new ArgumentOutOfRangeException(nameof(dtype)),
@@ -160,10 +164,10 @@ internal sealed unsafe partial class HipSession : IDisposable
         Check(Synchronize(_stream));
     }
 
-    private void Enqueue<T>(nint function, uint gridX, uint gridY, T args) where T : unmanaged
+    private void Enqueue<T>(nint function, uint gridX, uint gridY, T args, uint gridZ = 1) where T : unmanaged
     {
         void* parameter = &args;
-        Check(Launch(function, gridX, gridY, 1, 256, 1, 1, 0, _stream, &parameter, null));
+        Check(Launch(function, gridX, gridY, gridZ, 256, 1, 1, 0, _stream, &parameter, null));
     }
 
     public void Dispose()
