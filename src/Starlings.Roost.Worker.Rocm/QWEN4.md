@@ -24,11 +24,15 @@ tools/gpu-lease run --device gfx1151 --need-mib 24576 --stream F -- \
 
 ## Adaptive greedy verification
 
-With the v2 draft enabled, greedy decoding verifies up to seven inputs per step. After each draft proposal the worker computes its top-token probability over the configured draft vocabulary. It multiplies the corresponding acceptance estimates from the checkpoint's 50-bin `mtp.spec_cost.cal_g` table. Below 0.75 it stops extending the candidate and verifies the prefix including that proposal. This threshold is a scheduling heuristic. The target still scores the entire vocabulary and supplies every returned ID. Sampled verification keeps its four-row limit. Adapter requests bypass drafting.
+With the v2 draft enabled, greedy decoding verifies up to seven inputs per step. After each draft proposal the worker computes its top-token probability over the configured draft vocabulary. It looks up the most recent proposal's acceptance estimate in the checkpoint's 50-bin `mtp.spec_cost.cal_g` table. Below 0.75 it stops extending the candidate and verifies the prefix including that proposal. This threshold is a scheduling heuristic. The target still scores the entire vocabulary and supplies every returned ID. Sampled verification keeps its four-row limit. Adapter requests bypass drafting.
 
 Seven rows leave at most six unaccepted inputs in the sixteen-entry convolution ring, preserving all three history positions needed at the next step. The worker retains one DeltaNet matrix per layer plus two alternating buffers of compact updates when drafting. The hardware `--mtp-check` harness compares forced acceptance lengths against serial distributions and checks adaptive greedy tokens against serial argmax.
 
 The greedy worker can queue the next proposal as it returns an accepted window. Only the draft block advances during this overlap. The next verification consumes the proposal after validating the sequence, position and input token. The worker skips this work at accepted stops and when the token budget or context cannot hold two more positions. A reset discards the queued result.
+
+## Q8 input layout
+
+The loader groups each lane's four adjacent byte pairs inside a 256-column chunk. Each pair belongs to a different 64-column group. The scale and offset pairs stay in file order at the end of each row. This applies to the target mixers and the Q8 draft projections. The tiled prompt path reads the same layout. The mixer harness checks each packed byte against the file, including the scale and offset bytes.
 
 ## Short DeltaNet windows
 

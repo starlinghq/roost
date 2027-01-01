@@ -122,7 +122,9 @@ __device__ inline void mix_tile(Step p) {
             #pragma unroll
             for (unsigned j=0; j<16; ++j) {
                 x[j] = _Float16(src[k+i+j]);
-                y[j] = _Float16(fmaf(float(w[k+i+j]),d,m));
+                // Read the same four pairs per lane as affine_rows.
+                unsigned code = (k & ~255u) + ((i+j)/2)*8 + ((k/64)&3)*2 + (j&1);
+                y[j] = _Float16(fmaf(float(w[code]),d,m));
             }
             out = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x,y,out);
         }
