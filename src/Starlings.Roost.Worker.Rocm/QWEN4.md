@@ -6,6 +6,8 @@ The context limit is **16,384 tokens including generation**. Each attention laye
 
 The hardware harness accepts `--index` in place of `--generate` and its arguments. It compares 55 device selections with a CPU sort for 513 to 4,096 candidates, including constant and tied scores. Run this under the same lease. This only tests the selection stage.
 
+The hardware harness also accepts `--gqa`. It compares the single-head and paired-head attention kernels element for element, including the transition to sparse selection, partial groups and long histories. Prompt batches of 16 or more positions reuse each key and value load across two heads. Smaller batches use a single head per workgroup. Both kernels retain the per-head reduction order.
+
 ## Repeat the smoke test
 
 Follow the [hardware setup](README.md) with the model, sidecar and lease variables from [HT4 verification](HT4.md). Use local immutable files with verified digests. The standalone harness consumes integer token IDs and emits raw greedy completion IDs. Each line starts an independent sequence. An optional integer `chunk` between 1 and 32 sets the prompt chunk size. Set it to 1 for a serial comparison. The first and last prompts are identical to check reset after unrelated requests.

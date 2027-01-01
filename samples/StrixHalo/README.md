@@ -29,6 +29,8 @@ On Radeon 8060S the arithmetic example returned 42 with separate reasoning, and 
 
 Set `ROOST_STRIX_WMMA=1` for both host and worker before launch to try wave32 matrix instructions on gfx1151. This increases the prompt chunk limit to 512. Chunks with at least 16 positions use FP16 operands and FP32 accumulation for HT4 and the Q8 channel mixers. The worker groups top-eight routes by expert on the GPU and scatters each result to its original token and selection slot. The injection rows retain full precision. The last tile masks absent rows. Smaller chunks and token generation use the ordinary kernels.
 
+Set `ROOST_STRIX_WMMA=long` to opt in only for requests starting with a full 512-token chunk. A shorter first chunk retains the original 32-token execution boundaries throughout that request. This lets short queries use the reference precision.
+
 The lower input precision and different summation order can change routing, logits and sampled or greedy output. Compare on your own prompts before using this mode. Omit the variable to use the 32-token reference path. Both modes support the adapter catalog and optional greedy speculation.
 
 After the [hardware setup](../../src/Starlings.Roost.Worker.Rocm/HT4.md), run the tile checks using the same immutable checkpoint. They compare full and partial HT4 tiles with the CPU reference and compare both mixer directions with the ordinary GPU reductions. The mixer test includes a guard row and checks all four injection outputs.
@@ -56,10 +58,16 @@ The supported format is plain dense LoRA with a uniform rank of 1–256 within e
 
 Run the hardware test project's `--peft` command for CPU-only checks of loader conversions, offsets, geometry, nonfinite values, changed files, invalid directories and unsupported options. On Radeon 8060S, two local rank-2 lm_head adapters trained on twelve synthetic tickets returned the intended labels on four held-out prompts. One used FP32 and the other FP16. The sum produced a third label set. Twenty-four sequential and sixteen overlapping one-token HTTP requests exercised base, each adapter and the stack. The base output repeated after switches. The worker serialized these requests. These fixtures test dispatch and isolation only.
 
-## Optional greedy speculation
+## Optional speculation
 
-Set `ROOST_STRIX_MTP=1` in the environment of both host and child to use the pinned `qwen4-35b-a3b-drafter-v2.hgn` sidecar in MODEL_DIRECTORY. The worker checks its SHA-256 before use. This is a fixed three-proposal window for plain greedy base-model decoding. Sampling, penalties, logprobs and adapter requests take the ordinary path. Unpenalized greedy token selection can run on device with or without the sidecar.
+Set `ROOST_STRIX_MTP=1` in the environment of both host and child to use the pinned `qwen4-35b-a3b-drafter-v2.hgn` sidecar in MODEL_DIRECTORY. The worker checks its SHA-256 before use. This is a fixed three-proposal window for plain greedy base-model decoding. By default, sampling, penalties and logprobs take the ordinary path. Unpenalized greedy token selection can run on device with or without the sidecar.
 
 The worker scores the current input and up to three successive guesses together with the target model. It emits only target tokens, stopping verification at the first mismatch. A short queue can be consumed only by the same sequence at the expected position with its last emitted token. A new sequence resets the queue, n-gram history, recurrent state selection and attention range. There is still one token per C2 result. The host can stop or cancel without publishing a speculative suffix.
 
-For a hardware regression, replace `--generate "$MODEL" "$TABLE"` in the [text harness](../../src/Starlings.Roost.Worker.Rocm/QWEN4.md) with `--mtp "$MODEL" "$TABLE" "$DRAFTER"`. The optional integer `width` per line ranges from 1 (serial) to 4. Compare all output IDs, including prompts with early EOS and small final windows. The draft's calibration curves are ignored. Sampling from speculative distributions and general MTP profiles are unsupported.
+For a hardware regression, replace `--generate "$MODEL" "$TABLE"` in the [text harness](../../src/Starlings.Roost.Worker.Rocm/QWEN4.md) with `--mtp "$MODEL" "$TABLE" "$DRAFTER"`. The optional integer `width` per line ranges from 1 (serial) to 4. Compare all output IDs, including prompts with early EOS and small final windows. The draft's calibration curves are ignored.
+
+Set `ROOST_STRIX_SAMPLE_MTP=1` alongside `ROOST_STRIX_MTP=1` to try verification for sampled base-model requests. The draft still proposes greedily. The target computes a full distribution for each proposed position. The host sampler consumes one distribution per actual plan using its live seed, offset, penalties and logprob settings. A mismatch discards the remaining logits and rewinds the sequence state. Adapter requests bypass both forms of speculation.
+
+For optional draft vocabulary limits, set `ROOST_STRIX_DRAFT_VOCAB` to 16384, 32768, 65536 or 98304. This restricts the draft projection to the first token IDs. The target still scores the full vocabulary. Acceptance can fall on text using many IDs outside the selected prefix. Omit the variable for full draft scoring.
+
+To check the sampled path, use `--mtp-check "$MODEL" "$TABLE" "$DRAFTER"` with the same lease and harness. The fixture accepts different prefix lengths, forces corrections, and compares each retained target logit with a serial replay.

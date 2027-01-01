@@ -18,7 +18,9 @@ internal static class Qwen4Assets
     internal const string TokenizerHash = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e";
     internal const int Blocks = 1024;
     internal const int BlockSize = 16;
-    internal static readonly bool Tiles = Environment.GetEnvironmentVariable("ROOST_STRIX_WMMA") == "1";
+    private static readonly string? TileMode = Environment.GetEnvironmentVariable("ROOST_STRIX_WMMA");
+    internal static bool Tiles => TileMode is "1" or "long";
+    internal static bool LongOnly => TileMode == "long";
     internal const int TileLimit = 512;
     internal static int TokensPerStep => Tiles ? TileLimit : 32;
     internal static int IndexRing => 2 * TokensPerStep;

@@ -26,6 +26,12 @@ internal static class Program
             throw new InvalidOperationException("Run the hardware tests through tools/gpu-lease.");
         }
 
+        if (args is ["--mtp-check", var model, var ngram, var drafter])
+        {
+            VerificationTests.Run(model, ngram, drafter);
+            return;
+        }
+
         if (args is ["--mtp", var target, var sidecar, var draft])
         {
             Generate.Run(target, sidecar, draft);
@@ -39,6 +45,12 @@ internal static class Program
         }
 
         using var gpu = new HipSession();
+        if (args is ["--gqa"])
+        {
+            GqaTests.Run(gpu);
+            return;
+        }
+
         if (args is ["--index"])
         {
             IndexTests.Run(gpu);

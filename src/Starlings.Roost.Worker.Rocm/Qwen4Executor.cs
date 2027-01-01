@@ -21,7 +21,10 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
     private readonly int[] _verified = new int[Qwen4.VerifyRows];
     private int _next, _count;
     private int _expected = -1;
-    private bool _canDraft;
+    private bool _canDraft, _sampleWindow;
+    private readonly bool _sampleDraft = Environment.GetEnvironmentVariable("ROOST_STRIX_SAMPLE_MTP") == "1";
+    private float[]? _windowLogits;
+    private int _previous;
 
     public WorkerIdentity Identity => new(KernelAbi.Version,
         catalog.Manifest,
@@ -87,13 +90,14 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
         {
             _next = _count = 0;
             _expected = -1;
+            _sampleWindow = false;
             _canDraft = Qwen4Assets.DraftEnabled && sequence.LoraSlot < 0;
             model.Reset(sequence.LoraSlot, _canDraft);
             _slot = sequence.LoraSlot;
             _handle = sequence.Handle;
         }
 
-        // The worker can be ahead by a verified greedy prefix. Only the next
+        // The worker can be ahead by a verification window. Only the next
         // position and the token we just emitted may consume that prefix.
         int pending = _count - _next;
         if (_slot != sequence.LoraSlot || _handle != sequence.Handle
@@ -111,7 +115,7 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
                 && sampling.PresencePenalty == 0 && sampling.FrequencyPenalty == 0;
             if (_expected >= 0)
             {
-                if (!greedy || input.Length != 1 || input[0] != _expected)
+                if (greedy == _sampleWindow || input.Length != 1 || input[0] != _expected)
                 {
                     return StepOutcome.Recoverable((int)PlanRejection.Malformed);
                 }
@@ -124,8 +128,35 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
                         width = (int)Math.Min((uint)width, sequence.MaxNewTokensLeft);
                     }
 
-                    _count = model.GreedyStep(_expected, _verified.AsSpan(0, width));
+                    if (_sampleWindow)
+                    {
+                        _count = width;
+                        _windowLogits ??= new float[Qwen4.VerifyRows * Qwen4.Vocab];
+                        _previous = model.ProposeSampled(_expected, _verified.AsSpan(0, width),
+                            _windowLogits.AsSpan(0, width * Qwen4.Vocab));
+                    }
+                    else
+                    {
+                        _count = model.GreedyStep(_expected, _verified.AsSpan(0, width));
+                    }
+
                     _next = 0;
+                }
+
+                if (_sampleWindow)
+                {
+                    // Advance the sampler only on real requests. The current plan
+                    // supplies the seed, offset, penalties, stops and logprobs.
+                    var draw = _sampler.Sample(step, _windowLogits.AsSpan(_next * Qwen4.Vocab, Qwen4.Vocab));
+                    _expected = draw.Tokens[0];
+                    ++_next;
+                    if (_next == _count || _verified[_next] != _expected)
+                    {
+                        model.Accept(_verified.AsSpan(0, _count), _next, _previous);
+                        _count = _next = 0;
+                    }
+
+                    return StepOutcome.Ok(StepResultWriter.Write(result, step, draw.Tokens, draw.Logprobs, default));
                 }
 
                 _expected = _verified[_next++];
@@ -139,7 +170,7 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
                 return StepOutcome.Ok(StepResultWriter.Write(result, step, [token], default));
             }
 
-            if (_canDraft)
+            if (_canDraft && !_sampleDraft)
             {
                 model.DisableDrafting();
                 _canDraft = false;
@@ -153,6 +184,12 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
         model.Forward(input, sequence.Sample ? _logits : Span<float>.Empty);
 
         var output = _sampler.Sample(step, sequence.Sample ? _logits : ReadOnlySpan<float>.Empty);
+        if (_canDraft && sequence.Sample)
+        {
+            _sampleWindow = true;
+            _expected = output.Tokens[0];
+        }
+
         return StepOutcome.Ok(StepResultWriter.Write(result, step, output.Tokens, output.Logprobs, default));
     }
 

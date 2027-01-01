@@ -10,7 +10,8 @@ internal sealed partial class Qwen4 : IDisposable
 {
     internal static readonly int Chunk = Qwen4Assets.TokensPerStep;
     private int _rows = 1;
-    private bool UseTiles => Qwen4Assets.Tiles && _rows >= 16;
+    private bool _tiledPrompt;
+    private bool UseTiles => _tiledPrompt && _rows >= 16;
     internal const int Vocab = 248320;
     internal const int Capacity = Qwen4Assets.Blocks * Qwen4Assets.BlockSize;
     private const int Eos = 248044;
@@ -376,7 +377,7 @@ internal sealed partial class Qwen4 : IDisposable
             Run("index_select", 1, _scores, _chosen, x: _position);
         }
 
-        Run("attention", 16, _qkv, _history[i], _state[i], _values, _chosen, x: _position);
+        Run(_rows >= 16 ? "attention2" : "attention", _rows >= 16 ? 8 : 16, _qkv, _history[i], _state[i], _values, _chosen, x: _position);
         Project(p + "o_proj", _values, _result);
     }
 
@@ -427,10 +428,10 @@ internal sealed partial class Qwen4 : IDisposable
         return top[0];
     }
 
-    private void ForwardCore(ReadOnlySpan<int> tokens, Span<float> logits, Span<int> verified, Span<int> top = default)
+    private void ForwardCore(ReadOnlySpan<int> tokens, Span<float> logits, Span<int> verified, Span<int> top = default, bool verifyScores = false)
     {
         if (tokens.Length < 1 || tokens.Length > Chunk || _position > Capacity - tokens.Length
-            || (!logits.IsEmpty && logits.Length != Vocab))
+            || (verifyScores ? logits.Length != Vocab * tokens.Length : !logits.IsEmpty && logits.Length != Vocab))
         {
             throw new ArgumentException("Qwen4 position or output extent out of range.");
         }
@@ -440,7 +441,20 @@ internal sealed partial class Qwen4 : IDisposable
             ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)token, (uint)Vocab);
         }
 
-        _verifying = !verified.IsEmpty;
+        if (_position == 0)
+        {
+            _tiledPrompt = Qwen4Assets.Tiles && (!Qwen4Assets.LongOnly || tokens.Length == Chunk);
+        }
+
+        // Preserve the reference chunk boundaries for short prompts. Only the
+        // final chunk needs the vocabulary projection and any token selection.
+        while (!_tiledPrompt && tokens.Length > 32)
+        {
+            ForwardCore(tokens[..32], [], []);
+            tokens = tokens[32..];
+        }
+
+        _verifying = !verified.IsEmpty || verifyScores;
         _rows = tokens.Length;
         for (int i = 0; i < _rows; ++i)
         {
@@ -483,7 +497,15 @@ internal sealed partial class Qwen4 : IDisposable
         {
             Mix("hyper_connection_mixer.", false);
             Project("lm_head", _mixed, _logits);
-            TopOne(verified);
+            if (verifyScores)
+            {
+                _gpu.Download(_logits, logits);
+            }
+            else
+            {
+                TopOne(verified);
+            }
+
             _verifying = false;
         }
         else if (!logits.IsEmpty || !top.IsEmpty)
