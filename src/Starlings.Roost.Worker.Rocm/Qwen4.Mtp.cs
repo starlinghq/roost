@@ -61,6 +61,11 @@ internal sealed partial class Qwen4
                 bytes = PackLinear(bytes, 256);
             }
 
+            if (type == 7 && shape is [_, _])
+            {
+                PackMixer(bytes, shape[0], shape[1]);
+            }
+
             var device = _gpu.Allocate((ulong)bytes.Length, DType.U8);
             _gpu.Upload<byte>(device, bytes);
             _weights.Add(key, device);
@@ -278,7 +283,6 @@ internal sealed partial class Qwen4
         int previous = _last;
         inputs[0] = first;
         width = inputs.Length;
-        float rate = 1;
         for (int i = 1; i < inputs.Length; ++i)
         {
             bool more = adapt && i + 1 < inputs.Length;
@@ -294,11 +298,10 @@ internal sealed partial class Qwen4
 
             if (more)
             {
-                // Approximate the probability that another draft row will be useful.
-                // Keep the row already proposed. Only the target chooses output IDs.
+                // Use the checkpoint's estimate for the most recent proposal.
+                // Keep that proposal. Only the target chooses output IDs.
                 int bin = Math.Clamp((int)(_confidence * _calibration.Length), 0, _calibration.Length - 1);
-                rate *= _calibration[bin];
-                if (rate < 0.75f)
+                if (_calibration[bin] < 0.75f)
                 {
                     width = i + 1;
                     break;

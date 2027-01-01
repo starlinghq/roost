@@ -42,22 +42,46 @@ extern "C" __global__ void embed(Step p) {
     for (unsigned s = 0; s < 4; ++s) p.b[s*2048 + j] = v;
 }
 
-// Two contiguous projections of the same normalized input. Keep the 32-lane
-// accumulation order while distributing even the four injection rows.
+// A wave consumes four 64-column groups at once. The loader keeps
+// each lane's four byte pairs together and leaves scale/offset pairs
+// at the end of the row. Preserve the original scalar FMA order.
+using MixCodes = unsigned char __attribute__((ext_vector_type(8)));
+using MixScales = _Float16 __attribute__((ext_vector_type(8)));
+
+template<unsigned Width, unsigned Rows, bool Tail = false>
+__device__ inline void affine_rows(const float* x, const float* packed, unsigned row,
+                                   float (&sum)[Rows], unsigned live = Rows) {
+    constexpr unsigned Stride = Width + Width/16;
+    static_assert(Width % 256 == 0);
+    unsigned lane = threadIdx.x & 31;
+    const unsigned char* w = reinterpret_cast<const unsigned char*>(packed) + row*Stride;
+    const MixScales* dm = reinterpret_cast<const MixScales*>(w + Width);
+    constexpr unsigned Unroll = Rows == 1 ? 2 : 1;
+    #pragma unroll Unroll
+    for (unsigned start = 0; start < Width; start += 256) {
+        auto codes = reinterpret_cast<const MixCodes*>(w+start)[lane];
+        auto scales = dm[start/256];
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            unsigned j = start + 64*i + lane*2;
+            float d = scales[2*i], m = scales[2*i+1];
+            float a = fmaf(float(codes[2*i]), d, m);
+            float b = fmaf(float(codes[2*i+1]), d, m);
+            #pragma unroll
+            for (unsigned t = 0; t < Rows; ++t) {
+                unsigned off = (Tail && t >= live ? 0 : t)*Width + j;
+                sum[t] = fmaf(x[off], a, sum[t]);
+                sum[t] = fmaf(x[off+1], b, sum[t]);
+            }
+        }
+    }
+}
+
 template<unsigned Width>
 __device__ inline float affine(const float* x, const float* packed, unsigned row) {
-    const unsigned lane = threadIdx.x & 31;
-    const unsigned char* w = reinterpret_cast<const unsigned char*>(packed) + row*(Width + Width/16);
-    const _Float16* dm = reinterpret_cast<const _Float16*>(w + Width);
-    float sum = 0.f;
-    #pragma unroll 8
-    for (unsigned start = 0; start < Width; start += 64) {
-        unsigned j = start + 2*lane;
-        float m = dm[start/32 + 1], d = dm[start/32];
-        sum = fmaf(x[j], fmaf(float(w[j]), d, m), sum);
-        sum = fmaf(x[j+1], fmaf(float(w[j+1]), d, m), sum);
-    }
-    return wave_sum(sum);
+    float sum[1] = {};
+    affine_rows<Width,1>(x,packed,row,sum);
+    return wave_sum(sum[0]);
 }
 
 // Five to seven verification rows share the Q8 loads in two groups.
@@ -68,22 +92,9 @@ extern "C" __global__ void mix_window_down(Step p) {
     bool extra = row >= 256;
     if (extra && (!p.d || row >= 260)) return;
     unsigned first = Count*blockIdx.y;
-    const unsigned char* w = reinterpret_cast<const unsigned char*>(extra ? p.d : p.b)
-        + (extra ? row-256 : row)*8704;
-    const _Float16* dm = reinterpret_cast<const _Float16*>(w + 8192);
     float sum[Count] = {};
-    #pragma unroll 4
-    for (unsigned start=0; start<8192; start+=64) {
-        unsigned j = start + 2*lane;
-        float m = dm[start/32 + 1], d = dm[start/32];
-        float a = fmaf(float(w[j]), d, m), b = fmaf(float(w[j+1]), d, m);
-        #pragma unroll
-        for (unsigned t=0; t<Count; ++t) {
-            unsigned off = ((first+t < p.t) ? first+t : first)*8192 + j;
-            sum[t] = fmaf(p.a[off], a, sum[t]);
-            sum[t] = fmaf(p.a[off+1], b, sum[t]);
-        }
-    }
+    affine_rows<8192, Count, true>(p.a+first*8192, extra ? p.d : p.b,
+                                   extra ? row-256 : row, sum, p.t-first);
     #pragma unroll
     for (unsigned t=0; t<Count; ++t) {
         float v = wave_sum(sum[t]);
@@ -113,20 +124,8 @@ extern "C" __global__ void mix_down(Step p) {
 template<unsigned Rows>
 __device__ inline void mix_window(Step p) {
     const unsigned row = ix() >> 5, lane = threadIdx.x & 31;
-    const unsigned char* w = reinterpret_cast<const unsigned char*>(p.b) + row*272;
-    const _Float16* dm = reinterpret_cast<const _Float16*>(w + 256);
     float sum[Rows] = {};
-    #pragma unroll
-    for (unsigned start = 0; start < 256; start += 64) {
-        unsigned j = start + 2*lane;
-        float m = dm[start/32 + 1], d = dm[start/32];
-        float a = fmaf(float(w[j]), d, m), b = fmaf(float(w[j+1]), d, m);
-        #pragma unroll
-        for (unsigned t = 0; t < Rows; ++t) {
-            sum[t] = fmaf(p.a[t*256 + j], a, sum[t]);
-            sum[t] = fmaf(p.a[t*256 + j+1], b, sum[t]);
-        }
-    }
+    affine_rows<256, Rows>(p.a,p.b,row,sum);
     #pragma unroll
     for (unsigned t = 0; t < Rows; ++t) {
         float v = wave_sum(sum[t]);

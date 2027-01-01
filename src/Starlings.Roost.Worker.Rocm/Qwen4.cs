@@ -200,6 +200,11 @@ internal sealed partial class Qwen4 : IDisposable
                 data = PackLinear(data, shape[0]);
             }
 
+            if (format == 7 && shape is [_, 256 or 8192])
+            {
+                PackMixer(data, shape[0], shape[1]);
+            }
+
             var buffer = _gpu.Allocate((ulong)data.Length, DType.U8);
             _gpu.Upload<byte>(buffer, data);
             _weights.Add(name, buffer);
@@ -366,6 +371,30 @@ internal sealed partial class Qwen4 : IDisposable
         }
 
         return result;
+    }
+
+    // Transpose just the codes within each 256-column chunk. Each lane
+    // consumes four pairs, one from each 64-column group.
+    internal static void PackMixer(byte[] data, int rows, int k)
+    {
+        if (k <= 0 || k % 256 != 0 || rows <= 0 || data.Length != (long)rows * (k + (k / 16L)))
+        {
+            throw new InvalidDataException("Invalid Q8 mixer geometry.");
+        }
+
+        Span<byte> block = stackalloc byte[256];
+        for (int row = 0; row < data.Length; row += k + (k / 16))
+        {
+            for (int start = 0; start < k; start += 256)
+            {
+                var chunk = data.AsSpan(row + start, 256);
+                chunk.CopyTo(block);
+                for (int j = 0; j < 256; ++j)
+                {
+                    chunk[((j % 64) / 2 * 8) + ((j / 64) * 2) + (j % 2)] = block[j];
+                }
+            }
+        }
     }
 
     private void Mix(string p, bool inject = true, bool update = false, bool joint = false)

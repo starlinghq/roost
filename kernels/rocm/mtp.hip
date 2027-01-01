@@ -19,21 +19,8 @@ extern "C" __global__ void mtp_carry(Step p) {
 // hidden weights across streams and broadcast the embedding in registers.
 extern "C" __global__ void mtp_fc(Step p) {
     unsigned lane = threadIdx.x & 31, channel = ix()/32, row = blockIdx.y;
-    const unsigned char* w = reinterpret_cast<const unsigned char*>(p.b) + channel*2176;
-    const _Float16* dm = reinterpret_cast<const _Float16*>(w + 2048);
     float sum[4] = {};
-    #pragma unroll 4
-    for (unsigned start = 0; start < 2048; start += 64) {
-        unsigned j = start + 2*lane;
-        float m = dm[start/32 + 1], d = dm[start/32];
-        float a = fmaf(float(w[j]), d, m), b = fmaf(float(w[j+1]), d, m);
-        #pragma unroll
-        for (unsigned t=0; t<4; ++t) {
-            unsigned off = (row*4+t)*2048 + j;
-            sum[t] = fmaf(p.a[off], a, sum[t]);
-            sum[t] = fmaf(p.a[off+1], b, sum[t]);
-        }
-    }
+    affine_rows<2048,4>(p.a+row*8192, p.b, channel, sum);
     float embedding = affine<2048>(p.c + row*2048, p.d, channel);
     #pragma unroll
     for (unsigned t=0; t<4; ++t) {
