@@ -31,6 +31,53 @@ public sealed class SamplingTests
         return ids.ReadI32();
     }
 
+    [Theory]
+    [InlineData(0, 1f)]
+    [InlineData(0, 0.81f)]
+    [InlineData(32, 1f)]
+    [InlineData(256, 0.6f)]
+    [InlineData(3000, 0.99f)]
+    public void LargeRowMatchesIndependentSortedDraw(int k, float topP)
+    {
+        const int Vocab = 4099;
+        var rng = new Random(515);
+        float[] row = [.. Enumerable.Range(0, Vocab).Select(i => i % 7 == 0 ? 2f : rng.Next(-48, 48) / 8f)];
+        row[1] = float.NaN;
+        row[100] = float.NegativeInfinity;
+        int[] allowed = [.. Enumerable.Range(0, Vocab).Where(i => float.IsFinite(row[i]))];
+        double max = allowed.Max(i => row[i]);
+        var weights = allowed.ToDictionary(i => i, i => Math.Exp((row[i] - max) / 0.75f));
+        double norm = 0;
+        foreach (int i in allowed)
+        {
+            norm += weights[i];
+        }
+
+        var sorted = allowed.OrderByDescending(i => weights[i] / norm).ThenBy(i => i).Take(k == 0 ? Vocab : k).ToArray();
+        double total = 0, mass = 0;
+        foreach (int i in sorted)
+        {
+            total += weights[i] / norm;
+        }
+
+        foreach (int i in sorted)
+        {
+            mass += weights[i] / norm;
+            if (mass >= topP * total)
+            {
+                break;
+            }
+        }
+
+        for (ulong offset = 0; offset < 32; ++offset)
+        {
+            double draw = CpuPhilox.Uniform(73, offset) * mass;
+            double sum = 0;
+            int expected = sorted.First(i => (sum += weights[i] / norm) > draw);
+            Assert.Equal([expected], Run(row, Vocab, 0.75f, k, topP, 0, 73, offset));
+        }
+    }
+
     [Fact]
     public void StrideZeroMeansVocabAndAStrideBelowVocabThrows()
     {
