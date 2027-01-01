@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using Starlings.Roost.Abi;
+using Starlings.Roost.Plans;
 using Starlings.Roost.Strix;
 using Starlings.Roost.Transport;
 using Starlings.Roost.Worker.Eager;
@@ -17,6 +18,10 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
     private Qwen4? _model;
     private ulong _handle;
     private int _slot = -1;
+    private readonly int[] _verified = new int[Qwen4.VerifyRows];
+    private int _next, _count;
+    private int _expected = -1;
+    private bool _canDraft;
 
     public WorkerIdentity Identity => new(KernelAbi.Version,
         catalog.Manifest,
@@ -49,7 +54,13 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
             return HandshakeReject.WeightsDigest;
         }
 
-        _model = new Qwen4(weights, table, catalog);
+        string? draft = Qwen4Assets.DraftEnabled ? Path.Combine(directory, Qwen4Assets.Draft) : null;
+        if (draft is not null && !Qwen4Assets.Matches(draft, Qwen4Assets.DraftHash))
+        {
+            return HandshakeReject.WeightsDigest;
+        }
+
+        _model = new Qwen4(weights, table, catalog, draft);
         return HandshakeReject.None;
     }
 
@@ -74,18 +85,72 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
         var sequence = step.Sequences[0];
         if (sequence.PositionOffset == 0)
         {
-            model.Reset(sequence.LoraSlot);
+            _next = _count = 0;
+            _expected = -1;
+            _canDraft = Qwen4Assets.DraftEnabled && sequence.LoraSlot < 0;
+            model.Reset(sequence.LoraSlot, _canDraft);
             _slot = sequence.LoraSlot;
             _handle = sequence.Handle;
         }
 
-        if (_slot != sequence.LoraSlot || _handle != sequence.Handle || sequence.PositionOffset != model.Position || sequence.KvLength > Qwen4.Capacity)
+        // The worker can be ahead by a verified greedy prefix. Only the next
+        // position and the token we just emitted may consume that prefix.
+        int pending = _count - _next;
+        if (_slot != sequence.LoraSlot || _handle != sequence.Handle
+            || sequence.PositionOffset != model.Position - pending || sequence.KvLength > Qwen4.Capacity)
         {
             return StepOutcome.Recoverable((int)PlanRejection.OutOfRange);
         }
 
-        model.Forward(step.TokenIds.AsSpan(sequence.TokenStart, sequence.TokenCount),
-            sequence.Sample ? _logits : Span<float>.Empty);
+        var input = step.TokenIds.AsSpan(sequence.TokenStart, sequence.TokenCount);
+        if (sequence.Sample)
+        {
+            var sampling = sequence.Sampling;
+            bool greedy = ((sampling.Flags & SamplingOptions.Greedy) != 0 || sampling.Temperature == 0f)
+                && sampling.Logprobs == 0 && sampling.RepetitionPenalty is 0f or 1f
+                && sampling.PresencePenalty == 0 && sampling.FrequencyPenalty == 0;
+            if (_expected >= 0)
+            {
+                if (!greedy || input.Length != 1 || input[0] != _expected)
+                {
+                    return StepOutcome.Recoverable((int)PlanRejection.Malformed);
+                }
+
+                if (pending == 0)
+                {
+                    int width = Math.Min(Qwen4.VerifyRows, Qwen4.Capacity - model.Position);
+                    if (sequence.MaxNewTokensLeft > 0)
+                    {
+                        width = (int)Math.Min((uint)width, sequence.MaxNewTokensLeft);
+                    }
+
+                    _count = model.GreedyStep(_expected, _verified.AsSpan(0, width));
+                    _next = 0;
+                }
+
+                _expected = _verified[_next++];
+                return StepOutcome.Ok(StepResultWriter.Write(result, step, [_expected], default));
+            }
+
+            if (greedy)
+            {
+                int token = model.Greedy(input);
+                _expected = _canDraft ? token : -1;
+                return StepOutcome.Ok(StepResultWriter.Write(result, step, [token], default));
+            }
+
+            if (_canDraft)
+            {
+                model.DisableDrafting();
+                _canDraft = false;
+            }
+        }
+        else if (pending != 0 || _expected >= 0)
+        {
+            return StepOutcome.Recoverable((int)PlanRejection.Malformed);
+        }
+
+        model.Forward(input, sequence.Sample ? _logits : Span<float>.Empty);
 
         var output = _sampler.Sample(step, sequence.Sample ? _logits : ReadOnlySpan<float>.Empty);
         return StepOutcome.Ok(StepResultWriter.Write(result, step, output.Tokens, output.Logprobs, default));

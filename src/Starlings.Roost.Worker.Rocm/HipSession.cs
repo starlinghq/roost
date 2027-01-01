@@ -57,7 +57,9 @@ internal sealed unsafe partial class HipSession : IDisposable
         const string Resource = "strix.hip";
         using var source = new StreamReader(typeof(HipSession).Assembly.GetManifestResourceStream(Resource)!);
         using var model = new StreamReader(typeof(HipSession).Assembly.GetManifestResourceStream("qwen4.hip")!);
-        CheckCompiler(CreateProgram(out nint program, source.ReadToEnd() + "\n" + model.ReadToEnd(), Resource, 0, 0, 0));
+        using var mtp = new StreamReader(typeof(HipSession).Assembly.GetManifestResourceStream("mtp.hip")!);
+        string code = source.ReadToEnd() + "\n" + model.ReadToEnd() + "\n" + mtp.ReadToEnd();
+        CheckCompiler(CreateProgram(out nint program, code, Resource, 0, 0, 0));
         try
         {
             fixed (byte* arch = "--gpu-architecture=gfx1151"u8, standard = "-std=c++17"u8)

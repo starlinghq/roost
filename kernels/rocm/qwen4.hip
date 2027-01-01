@@ -167,7 +167,7 @@ extern "C" __global__ void ple_gate(Step p) {
     for (unsigned j = threadIdx.x; j < 2048; j += 256) p.d[start+j] = gate * p.c[j];
 }
 
-// Temporal convolution. One 3-entry ring per dilation phase per channel.
+// Temporal convolution. One 8-entry ring (3 history + speculative suffix) per dilation phase per channel.
 // At position zero the whole history is logically zero, including after a sequence reset.
 extern "C" __global__ void conv(Step p) {
     unsigned col = ix(), dil = p.y;
@@ -178,10 +178,10 @@ extern "C" __global__ void conv(Step p) {
         float sum = p.a[offset] * bf(p.b, col*4 + 3);
         #pragma unroll
         for (unsigned lag = 1; lag <= 3; lag++) {
-            unsigned row = phase*3 + (now + 3 - lag)%3;
+            unsigned row = phase*8 + (now + 8 - lag)%8;
             if (now >= lag) sum += p.c[row*8192 + col] * bf(p.b, col*4 + 3 - lag);
         }
-        p.c[(phase*3 + now%3)*8192 + col] = p.a[offset];
+        p.c[(phase*8 + now%8)*8192 + col] = p.a[offset];
         if (p.e) p.d[offset] += p.e[offset] + silu(sum);
         else p.d[offset] = silu(sum);
     }
@@ -212,7 +212,7 @@ extern "C" __global__ void delta_update(Step p) {
     float state[4];
     #pragma unroll
     for (unsigned r = 0; r < 4; ++r)
-        state[r] = p.x ? p.d[row*128 + lane + r*32] : 0.f;
+        state[r] = p.x ? p.d[p.y*524288 + row*128 + lane + r*32] : 0.f;
     for (unsigned n = 0; n < p.t; ++n) {
         const float* qkv = p.a + n*8192;
         float decay = p.b[n*512+head], beta = p.c[n*512+head];
@@ -235,10 +235,17 @@ extern "C" __global__ void delta_update(Step p) {
         }
         dot = wave_sum(dot);
         if (!lane) p.e[n*4096 + row] = dot;
+        if (p.z) {
+            #pragma unroll
+            for (unsigned r = 0; r < 4; ++r)
+                p.d[n*524288 + row*128 + lane + r*32] = state[r];
+        }
     }
-    #pragma unroll
-    for (unsigned r = 0; r < 4; ++r)
-        p.d[row*128 + lane + r*32] = state[r];
+    if (!p.z) {
+        #pragma unroll
+        for (unsigned r = 0; r < 4; ++r)
+            p.d[row*128 + lane + r*32] = state[r];
+    }
 }
 
 // Query and gate are interleaved by head. Rotate the first quarter of each 256-wide head.
