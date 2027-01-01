@@ -10,7 +10,16 @@ internal sealed partial class Qwen4 : IDisposable
 {
     internal static readonly int Chunk = Qwen4Assets.TokensPerStep;
     private int _rows = 1;
+    private const int PromptRows = 128;
     private bool _tiledPrompt;
+
+    internal static string RoutePlanner(int rows, bool tiles) => tiles ? "wmma_plan" : rows switch
+    {
+        >= 8 and <= PromptRows => "prompt_plan",
+        >= 5 and <= VerifyRows => "window_plan",
+        _ => "bundle",
+    };
+
     private bool _canJoin = true;
     private bool Join => _canJoin && Window && !_drafting && _adapted is null;
     private bool Window => _verifying && _rows is >= 2 and <= VerifyRows;
@@ -317,7 +326,7 @@ internal sealed partial class Qwen4 : IDisposable
         int groups = recurrent ? 1 : name switch
         {
             "wmma_up" or "wmma_down" => (_rows + 15) / 16,
-            "mix_window_down" => (_rows + 3) / 4,
+            "mix_window_down" or "mix_prompt_up" => (_rows + 3) / 4,
             _ => _rows,
         };
         _gpu.Enqueue(function, (uint)blocks, (uint)groups, new Step
@@ -408,12 +417,13 @@ internal sealed partial class Qwen4 : IDisposable
             Run("grouped_norm", 4, _residual, _weights[p + "hc_norm.weight"], _normalized, x: 2048);
         }
 
-        string down = Window && _rows >= 5 ? "mix_window_down" : UseTiles ? "wmma_down" : "mix_down";
+        bool prompt = _rows > VerifyRows && !UseTiles;
+        string down = prompt || (Window && _rows >= 5) ? "mix_window_down" : UseTiles ? "wmma_down" : "mix_down";
         Run(down, UseTiles ? (inject ? 3 : 2) : (inject ? 33 : 32),
             _normalized, _weights[p + "input_mix_weight_down.weight"], _low,
             inject ? _weights[p + "block_inject_weight.weight"] : default, _inject);
         bool window = _rows == 4 || Window;
-        Run(window ? "mix_window_up" : UseTiles ? "wmma_up" : "mix_up", UseTiles ? 64 : 1024,
+        Run(prompt ? "mix_prompt_up" : window ? "mix_window_up" : UseTiles ? "wmma_up" : "mix_up", UseTiles ? 64 : 1024,
             _low, _weights[p + "input_mix_weight_up.weight"], _gate, recurrent: window);
         if (!joint)
         {
@@ -543,8 +553,7 @@ internal sealed partial class Qwen4 : IDisposable
             Run("route", 1, _expertGates, _expertIds, _expertWeights);
             if (!_drafting && _rows > 1)
             {
-                Run(UseTiles ? "wmma_plan" : _rows is >= 5 and <= VerifyRows ? "window_plan" : "bundle", UseTiles ? 1 : (_rows + 31) / 32,
-                    _expertIds, _groups, recurrent: true);
+                Run(RoutePlanner(_rows, UseTiles), 1, _expertIds, _groups, recurrent: true);
             }
 
             Project(p + "experts.gate_up_proj", _mixed, _gateUp);
@@ -609,12 +618,12 @@ internal sealed partial class Qwen4 : IDisposable
             _tiledPrompt = Qwen4Assets.Tiles && (!Qwen4Assets.LongOnly || tokens.Length == Chunk);
         }
 
-        // Preserve the reference chunk boundaries for short prompts. Only the
-        // final chunk needs the vocabulary projection and any token selection.
-        while (!_tiledPrompt && tokens.Length > 32)
+        // The exact planner packs up to 1,024 routes. Only the final
+        // chunk needs the vocabulary projection and any token selection.
+        while (!_tiledPrompt && tokens.Length > PromptRows)
         {
-            ForwardCore(tokens[..32], [], []);
-            tokens = tokens[32..];
+            ForwardCore(tokens[..PromptRows], [], []);
+            tokens = tokens[PromptRows..];
         }
 
         _verifying = !verified.IsEmpty || verifyScores;

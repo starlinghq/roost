@@ -29,7 +29,7 @@ On Radeon 8060S the arithmetic example returned 42 with separate reasoning, and 
 
 Set `ROOST_STRIX_WMMA=1` for both host and worker before launch to try wave32 matrix instructions on gfx1151. This increases the prompt chunk limit to 512. Chunks with at least 16 positions use FP16 operands and FP32 accumulation for HT4 and the Q8 channel mixers. The worker groups top-eight routes by expert on the GPU and scatters each result to its original token and selection slot. The injection rows retain full precision. The last tile masks absent rows. Smaller chunks and token generation use the ordinary kernels.
 
-Set `ROOST_STRIX_WMMA=long` to opt in only for requests starting with a full 512-token chunk. A shorter first chunk retains the original 32-token execution boundaries throughout that request. This lets short queries use the reference precision.
+Set `ROOST_STRIX_WMMA=long` to opt in only for requests starting with a full 512-token chunk. Shorter requests use the reference precision in chunks of up to 128 positions. The prompt kernels group routes by expert and mask partial groups at the last position.
 
 The lower input precision and different summation order can change routing, logits and sampled or greedy output. Compare on your own prompts before using this mode. Omit the variable to use the 32-token reference path. Both modes support the adapter catalog and optional greedy speculation.
 

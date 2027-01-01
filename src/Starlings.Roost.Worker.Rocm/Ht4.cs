@@ -16,7 +16,7 @@ internal sealed unsafe partial class HipSession
     private readonly nint _htWmma;
     private readonly nint _htOut, _htActivate, _htShared, _htCombine;
     private readonly nint _routeScale, _bundle, _windowPlan;
-    private readonly nint _htDense2, _htDense3, _htDense4, _htDense5, _htDense6, _htDense7;
+    private readonly nint _htPrompt, _htDense2, _htDense3, _htDense4, _htDense5, _htDense6, _htDense7;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Ht4Params
@@ -290,7 +290,7 @@ internal sealed unsafe partial class HipSession
             uint bundles = count > 1 ? 256u + ((uint)(rows * active) / 16) : (uint)(rows + 15) / 16;
             Enqueue(_htWmma, (uint)n / 128, (uint)splits, p, bundles);
         }
-        else if (rows is >= 2 and <= Qwen4.VerifyRows && groups.Address != 0
+        else if (rows is >= 2 and <= 128 && groups.Address != 0
             && (matrix.GateUp ? splits == 8 : (k == 512 && n == 2048 && splits == 4)))
         {
             Enqueue(_htVerifyGroup, (uint)n / 128, (uint)splits, p, (uint)(active * rows));
@@ -298,6 +298,10 @@ internal sealed unsafe partial class HipSession
         else if (count == 1 && rows is 2 or 3 or 5 or 6 or 7)
         {
             Enqueue(rows switch { 2 => _htDense2, 3 => _htDense3, 5 => _htDense5, 6 => _htDense6, _ => _htDense7 }, (uint)n / 128, (uint)splits, p);
+        }
+        else if (count == 1 && rows >= 8 && rows % 4 != 0)
+        {
+            Enqueue(_htPrompt, (uint)n / 128, (uint)splits, p, (uint)(rows + 3) / 4);
         }
         else if (count == 1 && rows % 4 == 0)
         {

@@ -28,7 +28,7 @@ internal static class MixerTests
             gpu.Upload<float>(src, x);
             var actual = Evaluate(true);
             var reference = Evaluate(false);
-            for (int count = down ? 5 : 2; count <= Qwen4.VerifyRows; ++count)
+            for (int count = down ? 5 : 2; count <= 32; ++count)
             {
                 var window = Evaluate(false, count);
                 if (!window.Main.AsSpan(0, count * n).SequenceEqual(reference.Main.AsSpan(0, count * n))
@@ -94,8 +94,9 @@ internal static class MixerTests
                 {
                     A = src.Address, B = weights.Address, C = result.Address, D = injection.Address, E = other.Address, T = count,
                 };
-                uint groups = window ? (down ? (uint)(count + 3) / 4 : 1u) : tiles ? (Rows + 15) / 16u : Rows;
-                string prefix = window ? "mix_window_" : tiles ? "wmma_" : "mix_";
+                bool prompt = window && count > Qwen4.VerifyRows;
+                uint groups = window ? (down || prompt ? (uint)(count + 3) / 4 : 1u) : tiles ? (Rows + 15) / 16u : Rows;
+                string prefix = prompt && !down ? "mix_prompt_" : window ? "mix_window_" : tiles ? "wmma_" : "mix_";
                 gpu.Enqueue(gpu.Lookup(prefix + suffix),
                     tiles ? (down ? 3u : 64u) : (down ? 33u : 1024u), groups, step);
                 gpu.Download<float>(result, main);

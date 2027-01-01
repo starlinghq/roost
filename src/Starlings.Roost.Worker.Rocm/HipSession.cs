@@ -48,6 +48,7 @@ internal sealed unsafe partial class HipSession : IDisposable
             _htGrouped = Lookup("ht4_grouped");
             _htVerifyGroup = Lookup("ht4_verify_group");
             _htWmma = Lookup("ht4_wmma");
+            _htPrompt = Lookup("ht4_prompt");
             _htDense2 = Lookup("ht4_dense2");
             _htDense3 = Lookup("ht4_dense3");
             _htDense4 = Lookup("ht4_dense4");
