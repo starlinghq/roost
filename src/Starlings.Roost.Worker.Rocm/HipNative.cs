@@ -9,6 +9,9 @@ internal static unsafe partial class HipNative
     private const string Runtime = "libamdhip64.so.7";
     private const string Compiler = "libhiprtc.so.7";
 
+    [LibraryImport(Runtime, EntryPoint = "hipDeviceGetUuid")]
+    internal static partial int GetDeviceUuid(byte* uuid, int device);
+
     [LibraryImport(Runtime, EntryPoint = "hipGetErrorString")]
     private static partial nint ErrorString(int error);
 
