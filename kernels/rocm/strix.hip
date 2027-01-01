@@ -266,8 +266,20 @@ extern "C" __global__ void ht4_dense3(Ht4Params p) { dense_window<3>(p); }
 extern "C" __global__ void ht4_dense4(Ht4Params p) { dense_window<4>(p); }
 extern "C" __global__ void ht4_dense5(Ht4Params p) { dense_window<5>(p); }
 extern "C" __global__ void ht4_dense6(Ht4Params p) { dense_window<6>(p); }
+extern "C" __global__ void ht4_dense7(Ht4Params p) { dense_window<7>(p); }
 
 // Reuse a packed expert tile for matching routes across a four-token window.
+// The wide planner emits up to four one-based route IDs instead of a
+// 32-bit lane mask. Both the generic and fixed split paths consume it.
+__device__ inline bool wide_plan(Ht4Params p) {
+    return p.rows >= 5 && p.rows <= 7;
+}
+
+__device__ inline unsigned bundle_size(Ht4Params p, unsigned mask) {
+    if (!wide_plan(p)) return __builtin_popcount(mask);
+    return mask < 256 ? 1 : mask < 65536 ? 2 : 4;
+}
+
 template<bool Gate, unsigned Rows, bool Fixed = false>
 __device__ inline void ht4_group(Ht4Params p, unsigned mask) {
     unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
@@ -286,8 +298,13 @@ __device__ inline void ht4_group(Ht4Params p, unsigned mask) {
     unsigned ids[Rows], input[Rows];
     #pragma unroll
     for (unsigned r=0; r<Rows; ++r) {
-        ids[r] = mask ? (blockIdx.z & ~31u) + __builtin_ctz(mask) : blockIdx.z;
-        mask &= mask-1;
+        if (wide_plan(p)) {
+            ids[r] = mask ? (mask & 255)-1 : blockIdx.z;
+            mask >>= 8;
+        } else {
+            ids[r] = mask ? (blockIdx.z & ~31u) + __builtin_ctz(mask) : blockIdx.z;
+            mask &= mask-1;
+        }
         if (ids[r] >= gridDim.z) return;
         input[r] = (Gate ? ids[r]/8 : ids[r])*p.k + (lane >= 16 ? 8 : 0);
     }
@@ -332,7 +349,7 @@ __device__ inline void ht4_group(Ht4Params p, unsigned mask) {
 // within each partial sum while issuing two independent tile reads together.
 template<bool Gate>
 __device__ inline void verifier_group(Ht4Params p, unsigned mask) {
-    unsigned n = __builtin_popcount(mask);
+    unsigned n = bundle_size(p,mask);
     if (n==1) ht4_group<Gate,1,true>(p,mask);
     else if (n==2) ht4_group<Gate,2,true>(p,mask);
     else ht4_group<Gate,4,true>(p,mask);
@@ -348,7 +365,7 @@ extern "C" __global__ void ht4_verify_group(Ht4Params p) {
 extern "C" __global__ void ht4_grouped(Ht4Params p) {
     unsigned mask = p.groups[blockIdx.z];
     if (!mask) return;
-    unsigned n = __builtin_popcount(mask);
+    unsigned n = bundle_size(p,mask);
     if (p.gate_up) {
         if (n==1) ht4_part<true>(p);
         else if (n==2) ht4_group<true,2>(p,mask);
@@ -414,6 +431,7 @@ extern "C" __global__ void ht4_joint3(Joint j) { ht4_join<3>(j); }
 extern "C" __global__ void ht4_joint4(Joint j) { ht4_join<4>(j); }
 extern "C" __global__ void ht4_joint5(Joint j) { ht4_join<5>(j); }
 extern "C" __global__ void ht4_joint6(Joint j) { ht4_join<6>(j); }
+extern "C" __global__ void ht4_joint7(Joint j) { ht4_join<7>(j); }
 
 extern "C" __global__ void ht4_scatter(Joint j) {
     unsigned i = (blockIdx.x * 8 + threadIdx.x / 32) * 128 + (threadIdx.x & 31);

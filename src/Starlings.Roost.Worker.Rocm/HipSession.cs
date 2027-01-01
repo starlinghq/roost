@@ -41,7 +41,7 @@ internal sealed unsafe partial class HipSession : IDisposable
             _shrink = Lookup("lora_shrink");
             _expand = Lookup("lora_expand");
             _htIn = Lookup("ht4_input");
-            _htJoint = [Lookup("ht4_joint2"), Lookup("ht4_joint3"), Lookup("ht4_joint4"), Lookup("ht4_joint5"), Lookup("ht4_joint6")];
+            _htJoint = [Lookup("ht4_joint2"), Lookup("ht4_joint3"), Lookup("ht4_joint4"), Lookup("ht4_joint5"), Lookup("ht4_joint6"), Lookup("ht4_joint7")];
             _htScatter = Lookup("ht4_scatter");
             _htDot = Lookup("ht4_dot");
             _htGrouped = Lookup("ht4_grouped");
@@ -52,7 +52,9 @@ internal sealed unsafe partial class HipSession : IDisposable
             _htDense4 = Lookup("ht4_dense4");
             _htDense5 = Lookup("ht4_dense5");
             _htDense6 = Lookup("ht4_dense6");
+            _htDense7 = Lookup("ht4_dense7");
             _htOut = Lookup("ht4_output");
+            _htActivate = Lookup("ht4_activate");
         }
         catch
         {

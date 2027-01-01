@@ -5,7 +5,7 @@ namespace Starlings.Roost.Worker.Rocm;
 internal sealed partial class Qwen4
 {
     internal const int VerifyRows = Strix.Qwen4Assets.VerifyRows;
-    private const int ConvRing = 8;
+    private const int ConvRing = Strix.Qwen4Assets.ConvRing;
     private const string DraftLayer = "mtp.layers.0.";
     private readonly bool _hasDraft;
     private readonly int _draftVocab = Environment.GetEnvironmentVariable("ROOST_STRIX_DRAFT_VOCAB") switch
@@ -51,6 +51,11 @@ internal sealed partial class Qwen4
             }
 
             var bytes = draft.Read(key);
+            if (type == 0 && shape is [256, 2048])
+            {
+                bytes = HipSession.Interleave(bytes, 256, 64, 64);
+            }
+
             var device = _gpu.Allocate((ulong)bytes.Length, DType.U8);
             _gpu.Upload<byte>(device, bytes);
             _weights.Add(key, device);
