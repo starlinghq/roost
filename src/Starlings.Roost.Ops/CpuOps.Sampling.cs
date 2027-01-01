@@ -303,6 +303,15 @@ public readonly partial struct CpuOps
             prob[order[i]] /= sum;
         }
 
+        if (n >= 2048 && topK <= 0 && topP >= 1 && minP <= 0 && double.IsFinite(sum) && sum >= 1)
+        {
+            int fast = DrawFromPrefix(order, n, prob, CpuPhilox.Uniform(seed, offset));
+            if (fast >= 0)
+            {
+                return fast;
+            }
+        }
+
         OrderProbabilities(order, n, prob, topK, (int*)z);
         int keep = n;
         if (topK > 0 && topK < keep)
@@ -469,6 +478,60 @@ public readonly partial struct CpuOps
         return order[keep - 1];
     }
 
+    // Untruncated Reference draws only. Evaluate the 64 most probable tokens in exactly the sorted
+    // order, falling back without modifying order if the draw is outside or near an edge of this prefix.
+    // The finite softmax denominator includes exp(0) = 1. Its sequential sum and the final sorted
+    // sum of nonnegative probabilities each have relative error <= n*u/(1-n*u), u = 2^-53.
+    // Even for int.MaxValue terms, allowing for division, subnormal absolute errors and the rounded
+    // multiplication of the mass by a uniform in [0,1), 16*n*u bounds |uniform*mass - uniform|.
+    private static unsafe int DrawFromPrefix(int* order, int n, double* prob, double uniform)
+    {
+        const int Count = 64;
+        int* heap = stackalloc int[Count];
+        new ReadOnlySpan<int>(order, Count).CopyTo(new Span<int>(heap, Count));
+        BestK(heap, order, n, Count, prob);
+
+        double error = n * (16.0 / 9007199254740992.0);
+        double lower = uniform - error;
+        double upper = uniform + error;
+        double run = 0;
+        for (int i = 0; i < Count; ++i)
+        {
+            run += prob[heap[i]];
+            if (run > upper)
+            {
+                return heap[i];
+            }
+
+            if (run >= lower)
+            {
+                break;
+            }
+        }
+
+        return -1;
+    }
+
+    private static unsafe void BestK(int* heap, int* idx, int n, int k, double* prob)
+    {
+        // heap starts with a copy (possibly an alias) of the first k indices.
+        for (int i = (k / 2) - 1; i >= 0; --i)
+        {
+            SiftDown(heap, i, k, prob);
+        }
+
+        for (int i = k; i < n; ++i)
+        {
+            if (After(heap[0], idx[i], prob))
+            {
+                heap[0] = idx[i];
+                SiftDown(heap, 0, k, prob);
+            }
+        }
+
+        HeapSort(heap, k, prob);
+    }
+
     // The total and draw use sorted, sequential sums. Preserve the exact comparison order, including ties.
     // The row of penalised logits is dead after normalisation and provides at least n int32 scratch slots.
     private static unsafe void OrderProbabilities(int* idx, int n, double* prob, int topK, int* scratch)
@@ -492,22 +555,7 @@ public readonly partial struct CpuOps
 
         if (topK > 0 && topK <= n / 16)
         {
-            // The heap root is the worst of the best k entries seen so far.
-            for (int i = (topK / 2) - 1; i >= 0; --i)
-            {
-                SiftDown(idx, i, topK, prob);
-            }
-
-            for (int i = topK; i < n; ++i)
-            {
-                if (After(idx[0], idx[i], prob))
-                {
-                    idx[0] = idx[i];
-                    SiftDown(idx, 0, topK, prob);
-                }
-            }
-
-            HeapSort(idx, topK, prob);
+            BestK(idx, idx, n, topK, prob);
             return;
         }
 
