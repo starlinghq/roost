@@ -43,6 +43,7 @@ internal sealed unsafe partial class HipSession : IDisposable
             _htIn = Lookup("ht4_input");
             _htDot = Lookup("ht4_dot");
             _htGrouped = Lookup("ht4_grouped");
+            _htWmma = Lookup("ht4_wmma");
             _htDense4 = Lookup("ht4_dense4");
             _htOut = Lookup("ht4_output");
         }
@@ -59,7 +60,8 @@ internal sealed unsafe partial class HipSession : IDisposable
         using var source = new StreamReader(typeof(HipSession).Assembly.GetManifestResourceStream(Resource)!);
         using var model = new StreamReader(typeof(HipSession).Assembly.GetManifestResourceStream("qwen4.hip")!);
         using var mtp = new StreamReader(typeof(HipSession).Assembly.GetManifestResourceStream("mtp.hip")!);
-        string code = source.ReadToEnd() + "\n" + model.ReadToEnd() + "\n" + mtp.ReadToEnd();
+        using var tiles = new StreamReader(typeof(HipSession).Assembly.GetManifestResourceStream("tiles.hip")!);
+        string code = source.ReadToEnd() + "\n" + model.ReadToEnd() + "\n" + mtp.ReadToEnd() + "\n" + tiles.ReadToEnd();
         CheckCompiler(CreateProgram(out nint program, code, Resource, 0, 0, 0));
         try
         {

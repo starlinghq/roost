@@ -10,6 +10,7 @@
     <EmbeddedResource Include="../../kernels/rocm/strix.hip" LogicalName="strix.hip" />
     <EmbeddedResource Include="../../kernels/rocm/qwen4.hip" LogicalName="qwen4.hip" />
     <EmbeddedResource Include="../../kernels/rocm/mtp.hip" LogicalName="mtp.hip" />
+    <EmbeddedResource Include="../../kernels/rocm/tiles.hip" LogicalName="tiles.hip" />
     <InternalsVisibleTo Include="Starlings.Roost.Worker.Rocm.Tests.Rocm" />
   </ItemGroup>
 </Project>

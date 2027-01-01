@@ -276,11 +276,11 @@ extern "C" __global__ void attention_prepare(Step p) {
     }
 }
 
-// Separate scatter before pooling. The 64-row ring holds a full chunk plus
+// Separate scatter before pooling. The power-of-two ring holds a full chunk plus
 // any incomplete group retained from the preceding chunk.
 extern "C" __global__ void index_scatter(Step p) {
     unsigned i = threadIdx.x;
-    if (i < 128) p.b[((p.x + blockIdx.y) & 63)*128+i] = p.a[blockIdx.y*640+512+i];
+    if (i < 128) p.b[((p.x + blockIdx.y) & p.z)*128+i] = p.a[blockIdx.y*640+512+i];
 }
 
 extern "C" __global__ void last_row(Step p) {
@@ -301,7 +301,7 @@ extern "C" __global__ void index_prepare(Step p) {
         if ((pos & 3) != 3) return;
         pos -= 3;
         if (i < 128) {
-            const float* ring = p.d + (pos & 63)*128 + i;
+            const float* ring = p.d + (pos & p.z)*128 + i;
             v = (ring[0] + ring[128] + ring[256] + ring[384]) * 0.25f;
         }
     }
@@ -499,7 +499,7 @@ extern "C" __global__ void route(Step p) {
 
 // Group equal expert IDs among 32 routes without reordering the reduction.
 extern "C" __global__ void bundle(Step p) {
-    unsigned i = threadIdx.x, lane = i & 31;
+    unsigned i = ix(), lane = i & 31;
     bool valid = i < 8*p.t;
     unsigned expert = valid ? reinterpret_cast<const unsigned*>(p.a)[i] : 0;
     unsigned mask = unsigned(__ballot(valid));

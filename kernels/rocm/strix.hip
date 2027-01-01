@@ -111,8 +111,9 @@ struct Ht4Params {
     float* output;
     unsigned k, n, splits, gate_up, count, active;
     const unsigned* groups;
+    unsigned rows;
 };
-static_assert(sizeof(Ht4Params) == 96);
+static_assert(sizeof(Ht4Params) == 104);
 
 __device__ inline void butterfly(float& lo, float& hi) {
     float x = lo;

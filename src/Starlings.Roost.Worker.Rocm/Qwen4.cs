@@ -8,8 +8,9 @@ namespace Starlings.Roost.Worker.Rocm;
 // A model owns its session and one sequence slot. Starting at position zero resets recurrent state.
 internal sealed partial class Qwen4 : IDisposable
 {
-    internal const int Chunk = Qwen4Assets.TokensPerStep;
+    internal static readonly int Chunk = Qwen4Assets.TokensPerStep;
     private int _rows = 1;
+    private bool UseTiles => Qwen4Assets.Tiles && _rows >= 16;
     internal const int Vocab = 248320;
     internal const int Capacity = Qwen4Assets.Blocks * Qwen4Assets.BlockSize;
     private const int Eos = 248044;
@@ -58,9 +59,9 @@ internal sealed partial class Qwen4 : IDisposable
             {
                 _indexQk = Alloc(640 * Chunk);
                 _scores = Alloc((Capacity / 4) * Chunk);
-                _chosen = _gpu.Allocate(513 * Chunk, DType.I32);
+                _chosen = _gpu.Allocate((ulong)(513 * Chunk), DType.I32);
                 _rotated = Alloc(16384 * Chunk);
-                _partial = Alloc(Math.Max(Vocab, 16384 * 8 * Chunk));
+                _partial = Alloc(Math.Max(Vocab, 16384 * Math.Max(8 * 32, Chunk)));
                 _residual = Alloc(8192 * Chunk);
                 _normalized = Alloc(8192 * Chunk);
                 _low = Alloc(256 * Chunk);
@@ -75,8 +76,8 @@ internal sealed partial class Qwen4 : IDisposable
                 _values = Alloc(4096 * Chunk);
                 _tableRow = Alloc(2049 * Chunk);
                 _pleHistory = Alloc(8192 * 3 * ConvRing);
-                _groups = _gpu.Allocate(8 * Chunk, DType.I32);
-                _expertIds = _gpu.Allocate(8 * Chunk, DType.I32);
+                _groups = _gpu.Allocate((ulong)(1 + (18 * (256 + (Chunk / 2)))), DType.I32);
+                _expertIds = _gpu.Allocate((ulong)(8 * Chunk), DType.I32);
                 _expertGates = Alloc(256 * Chunk);
                 _expertWeights = Alloc(8 * Chunk);
                 _gateUp = Alloc(8192 * Chunk);
@@ -243,7 +244,7 @@ internal sealed partial class Qwen4 : IDisposable
                 Weight(p + "indexer.q_layernorm.weight", 0, 128);
                 Weight(p + "indexer.k_layernorm.weight", 0, 128);
                 _indexed[i] = Alloc((Capacity / 4) * 128);
-                _tail[i] = Alloc(64 * 128);
+                _tail[i] = Alloc(Qwen4Assets.IndexRing * 128);
                 _history[i] = Alloc(Capacity * 512);
                 _state[i] = Alloc(Capacity * 512);
             }
@@ -287,7 +288,7 @@ internal sealed partial class Qwen4 : IDisposable
             _functions.Add(name, function);
         }
 
-        _gpu.Enqueue(function, (uint)blocks, recurrent ? 1u : (uint)_rows, new Step
+        _gpu.Enqueue(function, (uint)blocks, recurrent ? 1u : (uint)(name is "wmma_up" or "wmma_down" ? (_rows + 15) / 16 : _rows), new Step
         {
             A = a.Address, B = b.Address, C = c.Address, D = d.Address, E = e.Address, F = f.Address,
             G = g.Address, X = x, Y = y, Z = z, T = _rows,
@@ -305,17 +306,21 @@ internal sealed partial class Qwen4 : IDisposable
         var matrix = _matrices[name];
         bool experts = matrix.Experts > 1;
         int split = matrix.N == Vocab ? 1 : matrix.K <= 512 ? 4 : 8;
+        if (UseTiles)
+        {
+            split = 1;
+        }
         _gpu.Project(matrix, input, output, _rotated, _partial, split, experts ? _expertIds : default, experts ? 8 : 1, _rows,
-            experts && _rows > 1 ? _groups : default);
+            experts && _rows > 1 ? _groups : default, UseTiles);
         ApplyAdapter(name, matrix, input, output);
     }
 
     private void Mix(string p, bool inject = true)
     {
         Run("grouped_norm", 4, _residual, _weights[p + "hc_norm.weight"], _normalized, x: 2048);
-        Run("mix_down", inject ? 33 : 32, _normalized, _weights[p + "input_mix_weight_down.weight"], _low,
+        Run(UseTiles ? "wmma_down" : "mix_down", UseTiles ? (inject ? 3 : 2) : (inject ? 33 : 32), _normalized, _weights[p + "input_mix_weight_down.weight"], _low,
             inject ? _weights[p + "block_inject_weight.weight"] : default, _inject);
-        Run("mix_up", 1024, _low, _weights[p + "input_mix_weight_up.weight"], _gate);
+        Run(UseTiles ? "wmma_up" : "mix_up", UseTiles ? 64 : 1024, _low, _weights[p + "input_mix_weight_up.weight"], _gate);
         Run("mix_streams", 8, _normalized, _gate, _mixed);
     }
 
@@ -356,9 +361,9 @@ internal sealed partial class Qwen4 : IDisposable
         Run("attention_prepare", cacheOnly ? 2 : 18, _qkv, _a, _b, _weights[p + "q_norm.weight"], _weights[p + "k_norm.weight"],
             _history[i], _state[i], x: _position, y: cacheOnly ? 16 : 0);
         Project(p + "indexer.index_qk_proj", _mixed, _indexQk);
-        Run("index_scatter", 1, _indexQk, _tail[i], x: _position);
+        Run("index_scatter", 1, _indexQk, _tail[i], x: _position, z: Qwen4Assets.IndexRing - 1);
         Run("index_prepare", cacheOnly ? 1 : 5, _indexQk, _weights[p + "indexer.q_layernorm.weight"],
-            _weights[p + "indexer.k_layernorm.weight"], _tail[i], _indexed[i], x: _position, y: cacheOnly ? 4 : 0);
+            _weights[p + "indexer.k_layernorm.weight"], _tail[i], _indexed[i], x: _position, y: cacheOnly ? 4 : 0, z: Qwen4Assets.IndexRing - 1);
         if (cacheOnly)
         {
             return;
@@ -381,7 +386,8 @@ internal sealed partial class Qwen4 : IDisposable
         Run("route", 1, _expertGates, _expertIds, _expertWeights);
         if (!_drafting && _rows > 1)
         {
-            Run("bundle", 1, _expertIds, _groups, recurrent: true);
+            Run(UseTiles ? "wmma_plan" : "bundle", UseTiles ? 1 : (_rows + 31) / 32,
+                _expertIds, _groups, recurrent: true);
         }
 
         Project(p + "experts.gate_up_proj", _mixed, _gateUp);
@@ -423,7 +429,7 @@ internal sealed partial class Qwen4 : IDisposable
 
     private void ForwardCore(ReadOnlySpan<int> tokens, Span<float> logits, Span<int> verified, Span<int> top = default)
     {
-        if (tokens.Length is < 1 or > Chunk || _position > Capacity - tokens.Length
+        if (tokens.Length < 1 || tokens.Length > Chunk || _position > Capacity - tokens.Length
             || (!logits.IsEmpty && logits.Length != Vocab))
         {
             throw new ArgumentException("Qwen4 position or output extent out of range.");

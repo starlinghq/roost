@@ -83,7 +83,7 @@ internal sealed partial class Qwen4
         Experts(Mlp + "experts.down_proj", 2048, 512);
 
         _indexed[40] = Alloc((Capacity / 4) * 128);
-        _tail[40] = Alloc(64 * 128);
+        _tail[40] = Alloc(Strix.Qwen4Assets.IndexRing * 128);
         _history[40] = Alloc(Capacity * 512);
         _state[40] = Alloc(Capacity * 512);
         _draftResidual = Alloc(Chunk * 8192);
