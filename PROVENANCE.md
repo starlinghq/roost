@@ -22,10 +22,12 @@ The llguidance pin is the one in `native/roost-grammar/Cargo.toml` and `Cargo.lo
 
 ## File format references
 
-The gfx1151 worker's independent C# and HIP implementations of the HGN1 v2 file layout, 4-bit pk16 tile mapping and normalized transforms use the format descriptions in [1bit-MONSTER/engine, tools/hgn_to_gguf.py](https://github.com/1bit-MONSTER/engine/blob/a2330baa44f451d309ca0e8f1ffcfaf2efb3258b/tools/hgn_to_gguf.py) at `a2330baa44f451d309ca0e8f1ffcfaf2efb3258b` (Apache-2.0) and measurements of a local checkpoint. No converter source, binary or model asset is bundled or fetched by the build.
+The gfx1151 worker consumes `Starlings.Weights`, `Starlings.Quantization` and `Starlings.Runtime.Rocm` 0.7.0-preview.1 as exact NuGet pins with content hashes in the worker and test lock files. The packages own HGN parsing, HT4 band packing and HIPRTC compilation of the GPU kernels. See [Starling's provenance](https://github.com/starlinghq/starling/blob/b156a31c56c26d95e7fe86e1ecc66fc9397e92f4/ai-dotnet/PROVENANCE.md).
+
+The original independent C# and HIP implementations of the HGN1 v2 file layout, 4-bit pk16 tile mapping and normalized transforms use the format descriptions in [1bit-MONSTER/engine, tools/hgn_to_gguf.py](https://github.com/1bit-MONSTER/engine/blob/a2330baa44f451d309ca0e8f1ffcfaf2efb3258b/tools/hgn_to_gguf.py) at `a2330baa44f451d309ca0e8f1ffcfaf2efb3258b` (Apache-2.0) and measurements of a local checkpoint. No converter source, binary or model asset is bundled or fetched by the build.
 
 For Qwen4 text semantics, the independent eager path uses the model's [configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/config.json), the [Transformers model](https://github.com/huggingface/transformers/blob/bca8e2bce57fcb10b418a54c37b8585d35449c16/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py) and the [llama.cpp model](https://github.com/ggml-org/llama.cpp/blob/7b923e60af99239b876f33c192b736623ab573cf/src/models/qwen4exp.cpp) as behavioral references. No implementation from those projects is built or bundled.
 
 ## Architecture references
 
-The wave32 fragment mapping in `kernels/rocm/tiles.hip` follows the register layout documented in [AMD GPUOpen, WMMA on RDNA 3](https://gpuopen.com/learn/wmma_on_rdna3/). Roost implements the scheduling, decoding and tile operations independently.
+The wave32 fragment mapping in Starling’s `Starlings.Runtime.Rocm/tiles.hip` follows the register layout documented in [AMD GPUOpen, WMMA on RDNA 3](https://gpuopen.com/learn/wmma_on_rdna3/). The implementation of scheduling, decoding and tile operations is independent.

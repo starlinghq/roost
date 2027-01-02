@@ -32,7 +32,7 @@ internal static class Program
                     var pairs = Peft.Load(adapter, name =>
                     {
                         var matrix = file[name + ".weight"];
-                        if (matrix.Storage != 16 || matrix.Codec != 0x1308 || matrix.Shape.Length != 2)
+                        if (matrix.Storage != 16 || matrix.Codec != Quantization.Ht4.Codec || matrix.Shape.Length != 2)
                         {
                             throw new InvalidDataException($"No supported dense projection {name}.");
                         }

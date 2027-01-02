@@ -1,4 +1,4 @@
-using System.Text;
+using Starlings.Runtime.Rocm;
 using Starlings.Roost.Abi;
 using static Starlings.Roost.Worker.Rocm.HipNative;
 
@@ -78,44 +78,11 @@ internal sealed unsafe partial class HipSession : IDisposable
 
     private static nint Build()
     {
-        const string Resource = "strix.hip";
-        using var source = new StreamReader(typeof(HipSession).Assembly.GetManifestResourceStream(Resource)!);
-        using var model = new StreamReader(typeof(HipSession).Assembly.GetManifestResourceStream("qwen4.hip")!);
-        using var mtp = new StreamReader(typeof(HipSession).Assembly.GetManifestResourceStream("mtp.hip")!);
-        using var tiles = new StreamReader(typeof(HipSession).Assembly.GetManifestResourceStream("tiles.hip")!);
-        string code = source.ReadToEnd() + "\n" + model.ReadToEnd() + "\n" + mtp.ReadToEnd() + "\n" + tiles.ReadToEnd();
-        CheckCompiler(CreateProgram(out nint program, code, Resource, 0, 0, 0));
-        try
+        byte[] image = Qwen4Kernels.Compile();
+        fixed (byte* p = image)
         {
-            fixed (byte* arch = "--gpu-architecture=gfx1151"u8, standard = "-std=c++17"u8)
-            {
-                byte** options = stackalloc byte*[2] { arch, standard };
-                int result = Compile(program, 2, options);
-                if (result != 0)
-                {
-                    CheckCompiler(LogSize(program, out nuint size));
-                    var log = new byte[checked((int)size)];
-                    fixed (byte* p = log)
-                    {
-                        CheckCompiler(Log(program, p));
-                    }
-
-                    throw new InvalidOperationException($"HIPRTC {result}: {Encoding.UTF8.GetString(log).TrimEnd('\0')}");
-                }
-            }
-
-            CheckCompiler(CodeSize(program, out nuint length));
-            var image = GC.AllocateUninitializedArray<byte>(checked((int)length));
-            fixed (byte* p = image)
-            {
-                CheckCompiler(Code(program, p));
-                Check(Load(out nint module, p));
-                return module;
-            }
-        }
-        finally
-        {
-            CheckCompiler(DestroyProgram(ref program));
+            Check(Load(out nint module, p));
+            return module;
         }
     }
 
