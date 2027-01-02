@@ -9,9 +9,13 @@ namespace roost_gdn_op::recurrent {
 
 using Bf16 = __nv_bfloat16;
 constexpr int kVectors = 82;  // 32 key, 32 query, 16 value, one decay/beta and one pad to a 32-byte boundary
-constexpr int kSteps = 4;     // tokens per asynchronous copy
+// SM86 uses more independent blocks per head and prefetches a longer stretch of tokens.
+// Only the assignment of state columns and the staging depth change. The 16-lane
+// reduction, FP32 rounding points and sequence boundaries are identical.
+constexpr int kSteps = ROOST_SM == 86 ? 8 : 4;
 constexpr int kThreads = 128;
-constexpr int kColumns = 4;   // state columns per group of 16 lanes
+constexpr int kColumns = ROOST_SM == 86 ? 2 : 4;
+static_assert(kDim % (kThreads / 16 * kColumns) == 0);
 constexpr int kBlocks = kDim / (kThreads / 16 * kColumns);
 
 __device__ __forceinline__ float Norm(const Bf16* ptr) {
