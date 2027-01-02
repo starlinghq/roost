@@ -9,11 +9,10 @@ namespace roost_gdn_op::recurrent {
 
 using Bf16 = __nv_bfloat16;
 constexpr int kVectors = 82;  // 32 key, 32 query, 16 value, one decay/beta and one pad to a 32-byte boundary
-// SM86 uses more independent blocks per head and prefetches a longer stretch of tokens.
-// Only the assignment of state columns and the staging depth change. The 16-lane
-// reduction, FP32 rounding points and sequence boundaries are identical.
-constexpr int kSteps = ROOST_SM == 86 ? 8 : 4;
-constexpr int kThreads = 128;
+// Each SM86 warp holds two columns per 16-lane group. A full stage covers nine
+// time steps, keeping the state in registers and the next tile in shared memory.
+constexpr int kSteps = ROOST_SM == 86 ? 9 : 4;
+constexpr int kThreads = ROOST_SM == 86 ? 256 : 128;
 constexpr int kColumns = ROOST_SM == 86 ? 2 : 4;
 static_assert(kDim % (kThreads / 16 * kColumns) == 0);
 constexpr int kBlocks = kDim / (kThreads / 16 * kColumns);
@@ -58,7 +57,15 @@ __global__ void Pack(const Bf16* q, const Bf16* k, const Bf16* v, const float* g
     const int dst = (col % 16) * 4 + (col / 16) % 4 + (col / 64) * 64;
     reinterpret_cast<float*>(row)[dst] = Divide(__bfloat162float(k[col]), nk);
     reinterpret_cast<float*>(row + 32)[dst] = __fmul_rn(Divide(__bfloat162float(q[col]), nq), scale);
-    reinterpret_cast<Bf16*>(row + 64)[col] = v[col];
+  }
+  // An odd stride can leave only some token rows aligned. Check this row before vectorizing.
+  if (ROOST_SM == 86 && (reinterpret_cast<uintptr_t>(v) % alignof(uint2)) == 0) {
+    reinterpret_cast<uint2*>(row + 64)[lane] = reinterpret_cast<const uint2*>(v)[lane];
+  } else {
+#pragma unroll
+    for (int i = lane; i < kDim; i += 32) {
+      reinterpret_cast<Bf16*>(row + 64)[i] = v[i];
+    }
   }
   if (lane == 0) {
     float decay;
@@ -82,6 +89,16 @@ __device__ __forceinline__ float Dot(float4 x, float4 y, const float* a) {
 }
 
 __device__ __forceinline__ void Prefetch(float4* dst, const float4* src, int start, int count) {
+  // A full stage needs no per-vector bounds check. A short or empty final copy still
+  // commits one group so wait_prior(1) always waits for the current stage.
+  if (ROOST_SM == 86 && start <= count - kSteps) {
+#pragma unroll
+    for (int i = threadIdx.x; i < kSteps * kVectors; i += kThreads) {
+      __pipeline_memcpy_async(dst + i, src + start * kVectors + i, sizeof(float4));
+    }
+    __pipeline_commit();
+    return;
+  }
 #pragma unroll
   for (int i = threadIdx.x; i < kSteps * kVectors; i += kThreads) {
     if (start + i / kVectors < count) {
@@ -126,6 +143,7 @@ __global__ void Update(const float4* __restrict__ packed, float* __restrict__ po
     const float4 k0 = row[lane], k1 = row[lane + 16], q0 = row[lane + 32], q1 = row[lane + 48];
     const float k[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
     const float decay = row[80].x, beta = row[80].y;
+    float y[kColumns];
 #pragma unroll
     for (int j = 0; j < kColumns; ++j) {
       const float value = __bfloat162float(reinterpret_cast<const Bf16*>(row + 64)[col + j]);
@@ -138,9 +156,16 @@ __global__ void Update(const float4* __restrict__ packed, float* __restrict__ po
       for (int i = 0; i < 8; ++i) {
         a[j][i] = __fmaf_rn(k[i], delta, a[j][i]);
       }
-      const float y = Dot(q0, q1, a[j]);
-      if (lane == 0) {
-        output[static_cast<uint64_t>(t) * kRow + j] = __float2bfloat16_rn(y);
+      y[j] = Dot(q0, q1, a[j]);
+    }
+    if (lane == 0) {
+      Bf16* out = output + static_cast<uint64_t>(t) * kRow;
+      if constexpr (kColumns == 2) {
+        // Validate requires 16-byte aligned output. Each group starts on an even column.
+        *reinterpret_cast<__nv_bfloat162*>(out) = __floats2bfloat162_rn(y[0], y[1]);
+      } else {
+#pragma unroll
+        for (int j = 0; j < kColumns; ++j) out[j] = __float2bfloat16_rn(y[j]);
       }
     }
   };
