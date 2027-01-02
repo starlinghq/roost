@@ -10,6 +10,7 @@ internal static unsafe class RopeCases
     {
         foreach (DType dt in new[] { DType.BF16, DType.F16 })
         {
+            CheckSingleToken(c, dt);
             // Qwen3.5-0.8B full-attention layers: 8 query heads, 2 KV heads, head_dim 256, partial_rotary_factor 0.25, theta 1e7.
             Rope(c, dt, "qwen35", 1, 8, 2, 256, 64, RopeKind.Default, false, 1e7f, MaxPos: 4096);
             Rope(c, dt, "qwen35", 17, 8, 2, 256, 64, RopeKind.Default, false, 1e7f, MaxPos: 4096);
@@ -26,6 +27,47 @@ internal static unsafe class RopeCases
         }
 
         Reject(c);
+    }
+
+    // Compare each single-token rotation with the same row of the general batched kernel.
+    // Include positions where a change to the fused multiply-add order can change a rounded bit.
+    private static void CheckSingleToken(Ctx c, DType dt)
+    {
+        int[] positions = [0, 1, 4095, 8192, 16384, 262143, 837331374, int.MaxValue];
+        const int Queries = 8 * 256, Keys = 2 * 256;
+        using var q = new Buf(dt, positions.Length * Queries).Randn(c.Rng);
+        using var k = new Buf(dt, positions.Length * Keys).Randn(c.Rng);
+        using var pos = new Buf(DType.I32, positions.Length);
+        positions.AsSpan().CopyTo(pos.As<int>());
+        q.Up();
+        k.Up();
+        pos.Up();
+        var p = new RopeParams
+        {
+            StructSize = (uint)sizeof(RopeParams), Q = q.DevSpan, K = k.DevSpan, Positions = pos.DevSpan,
+            Tokens = (uint)positions.Length, QHeads = 8, KvHeads = 2, HeadDim = 256, RotaryDim = 64, Theta = 1e7f,
+        };
+        c.Lib.Exec("rope-roost", ref p, c.Stream);
+        using var wantQ = Ctx.Fetch(q);
+        using var wantK = Ctx.Fetch(k);
+        q.Up();
+        k.Up();
+        p.Tokens = 1;
+        p.Q.Length = Queries;
+        p.K.Length = Keys;
+        p.Positions.Length = 1;
+        for (int i = 0; i < positions.Length; i++)
+        {
+            p.Q.Address = q.Dev + (i * Queries * sizeof(ushort));
+            p.K.Address = k.Dev + (i * Keys * sizeof(ushort));
+            p.Positions.Address = pos.Dev + (i * sizeof(int));
+            c.Lib.Exec("rope-roost", ref p, c.Stream);
+        }
+
+        q.Down();
+        k.Down();
+        c.Report(Compare.Bits($"Rope {dt} single versus batched q", q, wantQ));
+        c.Report(Compare.Bits($"Rope {dt} single versus batched k", k, wantK));
     }
 
     private static void Rope(Ctx c, DType dt, string label, int tokens, int qh, int kh, int hd, int rot, RopeKind kind, bool interleaved, float theta, int MaxPos)

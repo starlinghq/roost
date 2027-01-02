@@ -210,6 +210,36 @@ __global__ void RopeKernel(T* q, T* k, const int32_t* positions, uint32_t tokens
   }
 }
 
+// Each head owns a warp for one token with 32 NeoX pairs. Retain the same FP64
+// frequency and range reduction as RopeKernel for positions beyond the training window.
+template <typename T>
+__global__ void RotateHead(T* q, T* k, const int32_t* positions, double theta) {
+  const int i = threadIdx.x;
+  T* x = blockIdx.x < 8 ? q + blockIdx.x * 256 : k + (blockIdx.x - 8) * 256;
+  const float x1 = RopeLoad(x + i), x2 = RopeLoad(x + i + 32);
+  constexpr double kTwoPi = 6.283185307179586476925286766559;
+  const double freq = pow(theta, -2.0 * i / 64);
+  double angle = static_cast<double>(positions[0]) * freq;
+  angle -= kTwoPi * rint(angle / kTwoPi);
+  float s, c;
+  sincosf(static_cast<float>(angle), &s, &c);
+  // Match the rounding of both products added to the fused terms in RopeKernel on SM86.
+  RopeStore(x + i, __fmaf_rn(x1, c, -__fmul_rn(x2, s)));
+  RopeStore(x + i + 32, __fmaf_rn(x1, s, __fmul_rn(x2, c)));
+}
+
+// The general kernel handles aliased views in its original head order.
+bool SeparateRopeViews(const RoostRopeParams& p) {
+  auto separate = [](const void* a, uintptr_t a_bytes, const void* b, uintptr_t b_bytes) {
+    const auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
+    return x < y ? y - x >= a_bytes : x - y >= b_bytes;
+  };
+  const uintptr_t q_bytes = p.q_heads * p.head_dim * 2, k_bytes = p.kv_heads * p.head_dim * 2;
+  return separate(p.q.address, q_bytes, p.k.address, k_bytes) &&
+         separate(p.q.address, q_bytes, p.positions.address, sizeof(int32_t)) &&
+         separate(p.k.address, k_bytes, p.positions.address, sizeof(int32_t));
+}
+
 RoostStatus RopeRun(RoostContext*, const void* params, const RoostWorkspace*, void* stream) {
   constexpr char kOp[] = "Rope";
   if (auto s = CheckHeader(params, sizeof(RoostRopeParams), kOp)) return s;
@@ -245,6 +275,13 @@ RoostStatus RopeRun(RoostContext*, const void* params, const RoostWorkspace*, vo
       if (auto s = CheckSpan(p.positions, ROOST_DTYPE_I32, p.tokens, kOp, "positions")) return s;
       if (!Aligned(p.q.address, 2) || !Aligned(p.k.address, 2)) {
         return Fail(ROOST_STATUS_INVALID_ARGUMENT, "Rope: q and k must be 2-byte aligned");
+      }
+      if (ROOST_SM == 86 && p.tokens == 1 && p.q_heads == 8 && p.kv_heads == 2 && p.head_dim == 256 &&
+          rot == 64 && p.interleaved == 0 && p.kind == ROOST_ROPE_DEFAULT && SeparateRopeViews(p)) {
+        RotateHead<T><<<10, 32, 0, ToStream(stream)>>>(
+            static_cast<T*>(p.q.address), static_cast<T*>(p.k.address),
+            static_cast<const int32_t*>(p.positions.address), static_cast<double>(p.theta));
+        return FromCuda(cudaGetLastError());
       }
       const uint32_t blocks = (p.tokens + kRopeTokensPerBlock - 1) / kRopeTokensPerBlock;
       RopeKernel<T><<<blocks, 128, 0, ToStream(stream)>>>(
