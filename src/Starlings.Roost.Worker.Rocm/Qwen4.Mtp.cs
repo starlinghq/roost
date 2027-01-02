@@ -79,6 +79,14 @@ internal sealed partial class Qwen4
 
             var device = _gpu.Allocate((ulong)bytes.Length, DType.U8);
             _gpu.Upload<byte>(device, bytes);
+            if (type == 5 && shape is [256, var n, var k])
+            {
+                // Both expert stacks have 256 experts and a width
+                // divisible by 256. Each block permutes 2,048 codes.
+                uint elements = checked(256u * (uint)n * (uint)k);
+                _gpu.Enqueue(_gpu.Lookup("mtp_repack"), elements / 2048, 1, device.Address);
+            }
+
             _weights.Add(key, device);
         }
 
