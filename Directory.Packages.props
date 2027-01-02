@@ -14,6 +14,10 @@
     <PackageVersion Include="Starlings.Acquisition" Version="[0.5.0]" />
     <PackageVersion Include="Starlings.Generation.Abstractions" Version="[0.5.0]" />
     <PackageVersion Include="Starlings.Models.Qwen35" Version="[0.5.0]" />
+    <!-- Qwen4 gfx1151. Match the exact kernel launch ABI, HGN reader and compact matrix layout. -->
+    <PackageVersion Include="Starlings.Weights" Version="[0.7.0-preview.1]" />
+    <PackageVersion Include="Starlings.Quantization" Version="[0.7.0-preview.1]" />
+    <PackageVersion Include="Starlings.Runtime.Rocm" Version="[0.7.0-preview.1]" />
     <!-- R-009: the Qwen3 template (QwenChatTemplate). The definition package, without ONNX Runtime. -->
     <PackageVersion Include="Starlings.Models.QwenChat" Version="[0.5.0]" />
     <!-- Direct pin because Starlings.Tokenizers.Tokenizer is in the public API of Starlings.Generation.Roost (RoostModelProfile); the version must stay inside the exact range the Starling 0.5.0 packages require. -->

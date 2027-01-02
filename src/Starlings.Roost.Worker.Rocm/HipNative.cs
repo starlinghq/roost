@@ -3,11 +3,10 @@ using System.Runtime.InteropServices;
 
 namespace Starlings.Roost.Worker.Rocm;
 
-// Small Linux subset of the HIP 7 ABI, checked against hip_runtime_api.h and hiprtc.h.
+// Small Linux subset of the HIP 7 ABI, checked against hip_runtime_api.h.
 internal static unsafe partial class HipNative
 {
     private const string Runtime = "libamdhip64.so.7";
-    private const string Compiler = "libhiprtc.so.7";
 
     [LibraryImport(Runtime, EntryPoint = "hipDeviceGetUuid")]
     internal static partial int GetDeviceUuid(byte* uuid, int device);
@@ -55,41 +54,11 @@ internal static unsafe partial class HipNative
     [LibraryImport(Runtime, EntryPoint = "hipMemcpy")]
     internal static partial int Copy(nint destination, nint source, nuint bytes, int direction);
 
-    [LibraryImport(Compiler, EntryPoint = "hiprtcCreateProgram", StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial int CreateProgram(out nint program, string source, string name,
-        int headerCount, nint headers, nint headerNames);
-
-    [LibraryImport(Compiler, EntryPoint = "hiprtcCompileProgram")]
-    internal static partial int Compile(nint program, int optionCount, byte** options);
-
-    [LibraryImport(Compiler, EntryPoint = "hiprtcGetProgramLogSize")]
-    internal static partial int LogSize(nint program, out nuint size);
-
-    [LibraryImport(Compiler, EntryPoint = "hiprtcGetProgramLog")]
-    internal static partial int Log(nint program, byte* log);
-
-    [LibraryImport(Compiler, EntryPoint = "hiprtcGetCodeSize")]
-    internal static partial int CodeSize(nint program, out nuint size);
-
-    [LibraryImport(Compiler, EntryPoint = "hiprtcGetCode")]
-    internal static partial int Code(nint program, byte* code);
-
-    [LibraryImport(Compiler, EntryPoint = "hiprtcDestroyProgram")]
-    internal static partial int DestroyProgram(ref nint program);
-
     internal static void Check(int status, [CallerArgumentExpression(nameof(status))] string? operation = null)
     {
         if (status != 0)
         {
             throw new InvalidOperationException($"{operation} returned {status} ({Marshal.PtrToStringUTF8(ErrorString(status))})");
-        }
-    }
-
-    internal static void CheckCompiler(int status, [CallerArgumentExpression(nameof(status))] string? operation = null)
-    {
-        if (status != 0)
-        {
-            throw new InvalidOperationException($"{operation} returned HIPRTC status {status}");
         }
     }
 }

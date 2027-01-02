@@ -5,13 +5,13 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <Using Include="Starlings.Weights" />
+    <PackageReference Include="Starlings.Weights" />
+    <PackageReference Include="Starlings.Quantization" />
+    <PackageReference Include="Starlings.Runtime.Rocm" />
     <ProjectReference Include="../Starlings.Roost.Ops/Starlings.Roost.Ops.csproj" />
     <ProjectReference Include="../Starlings.Roost.Native/Starlings.Roost.Native.csproj" />
     <ProjectReference Include="../Starlings.Roost.Worker/Starlings.Roost.Worker.csproj" />
-    <EmbeddedResource Include="../../kernels/rocm/strix.hip" LogicalName="strix.hip" />
-    <EmbeddedResource Include="../../kernels/rocm/qwen4.hip" LogicalName="qwen4.hip" />
-    <EmbeddedResource Include="../../kernels/rocm/mtp.hip" LogicalName="mtp.hip" />
-    <EmbeddedResource Include="../../kernels/rocm/tiles.hip" LogicalName="tiles.hip" />
     <InternalsVisibleTo Include="Starlings.Roost.Worker.Rocm.Tests.Rocm" />
   </ItemGroup>
 </Project>
