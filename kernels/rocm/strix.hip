@@ -310,6 +310,9 @@ extern "C" __global__ void ht4_dense4(Ht4Params p) { pair_window<4>(p); }
 extern "C" __global__ void ht4_dense5(Ht4Params p) { pair_window<5>(p); }
 extern "C" __global__ void ht4_dense6(Ht4Params p) { pair_window<6>(p); }
 extern "C" __global__ void ht4_dense7(Ht4Params p) { pair_window<7>(p); }
+extern "C" __global__ void ht4_dense8(Ht4Params p) { pair_window<8>(p); }
+extern "C" __global__ void ht4_dense9(Ht4Params p) { pair_window<9>(p); }
+extern "C" __global__ void ht4_dense10(Ht4Params p) { pair_window<10>(p); }
 extern "C" __global__ void ht4_prompt(Ht4Params p) { pair_window<4,false,true>(p); }
 
 // Reuse a packed expert tile for matching routes across a four-token window.
@@ -499,6 +502,9 @@ extern "C" __global__ void ht4_joint4(Joint j) { ht4_join<4>(j); }
 extern "C" __global__ void ht4_joint5(Joint j) { ht4_join<5>(j); }
 extern "C" __global__ void ht4_joint6(Joint j) { ht4_join<6>(j); }
 extern "C" __global__ void ht4_joint7(Joint j) { ht4_join<7>(j); }
+extern "C" __global__ void ht4_joint8(Joint j) { ht4_join<8>(j); }
+extern "C" __global__ void ht4_joint9(Joint j) { ht4_join<9>(j); }
+extern "C" __global__ void ht4_joint10(Joint j) { ht4_join<10>(j); }
 
 extern "C" __global__ void ht4_scatter(Joint j) {
     unsigned i = (blockIdx.x * 8 + threadIdx.x / 32) * 128 + (threadIdx.x & 31);

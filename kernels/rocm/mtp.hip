@@ -38,6 +38,37 @@ extern "C" __global__ void mtp_linear(Step p) {
     if (!(threadIdx.x & 31)) p.c[row*p.y+j] = value;
 }
 
+// Dense draft projections only. Consume four pairs per lane and
+// keep the original Q8 scale and offset for each group of 64.
+template<unsigned Width>
+__device__ inline float compact_affine(const float* x, const float* packed, unsigned row) {
+    unsigned lane = threadIdx.x & 31;
+    const unsigned char* w = reinterpret_cast<const unsigned char*>(packed) + row*(Width/2 + Width/16);
+    const MixScales* dm = reinterpret_cast<const MixScales*>(w + Width/2);
+    float sum = 0.f;
+    #pragma unroll 2
+    for (unsigned start = 0; start < Width; start += 256) {
+        unsigned codes = reinterpret_cast<const unsigned*>(w + start/2)[lane];
+        MixScales scales = dm[start/256];
+        #pragma unroll
+        for (unsigned i=0; i<8; ++i) {
+            float code = float((codes >> (4*i)) & 15)*17.f;
+            float v = fmaf(code, float(scales[i & ~1]), float(scales[i | 1]));
+            sum = fmaf(x[start + (i/2)*64 + lane*2 + (i&1)], v, sum);
+        }
+    }
+    return wave_sum(sum);
+}
+
+extern "C" __global__ void mtp_compact(Step p) {
+    unsigned j = ix()/32, row = blockIdx.y;
+    if (j >= p.y) return;
+    const float* input = p.a + row*p.x;
+    float value = p.x == 2048 ? compact_affine<2048>(input,p.b,j)
+                : p.x == 4096 ? compact_affine<4096>(input,p.b,j) : compact_affine<512>(input,p.b,j);
+    if (!(threadIdx.x & 31)) p.c[row*p.y+j] = value;
+}
+
 // One wave transposes 256 four-bit codes in place. Each lane reads
 // one original word before any writes, then gathers columns lane+32*t.
 // Leave the leading codebook and the trailing scales untouched.
@@ -234,12 +265,13 @@ extern "C" __global__ void head_screen(Step p) {
     if (!lane) p.d[id]=sum*float(reinterpret_cast<const _Float16*>(p.c)[id]);
 }
 
-extern "C" __global__ void head_select(Step p) {
+template<unsigned Size>
+__device__ inline void select_group(Step p) {
     unsigned i = ix()/32, lane = threadIdx.x&31;
     float best = -__builtin_inff();
     int id = -1;
     #pragma unroll
-    for (unsigned j=0; j<4; ++j) {
+    for (unsigned j=0; j<Size/32; ++j) {
         unsigned token = i + (lane + j*32)*p.x;
         argmax_pair(best, id, p.a[token], int(token));
     }
@@ -247,6 +279,9 @@ extern "C" __global__ void head_select(Step p) {
         argmax_pair(best, id, __shfl_down(best,d,32), __shfl_down(id,d,32));
     if (!lane) reinterpret_cast<int*>(p.b)[i] = id;
 }
+
+extern "C" __global__ void head_select(Step p) { select_group<128>(p); }
+extern "C" __global__ void head_select256(Step p) { select_group<256>(p); }
 
 using Half8 = _Float16 __attribute__((ext_vector_type(8)));
 extern "C" __global__ void head_rerank(Step p) {

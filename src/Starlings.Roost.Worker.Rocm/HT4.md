@@ -27,7 +27,7 @@ The worker decodes each packed word once for up to four positions that select th
 
 ## Shared verifier projections
 
-For two to seven verifier rows, projections with the same input and identical left scale vectors can reuse one rotation. The model loader compares the scales for each group. Any difference disables grouping. The eligible groups are the DeltaNet input and gate, the attention query/key/value and index projections, and the shared expert gate and up projections. Each output uses its own right scales. Groups occupy disjoint 128-column bands of the same eight-way reduction scratch. Serial and draft paths keep individual projection calls. An adapter disables joining only in the affected attention or feed-forward block. The vocabulary projection applies its adapters independently.
+For two to ten verifier rows, projections with the same input and identical left scale vectors can reuse one rotation. The model loader compares the scales for each group. Any difference disables grouping. The eligible groups are the DeltaNet input and gate, the attention query/key/value and index projections, and the shared expert gate and up projections. Each output uses its own right scales. Groups occupy disjoint 128-column bands of the same eight-way reduction scratch. Serial and draft paths keep individual projection calls. An adapter disables joining only in the affected attention or feed-forward block. The vocabulary projection applies its adapters independently.
 
 The hardware HT4 suite checks router tie order and normalized weights. The verification replay also compares complete distributions from the grouped path against separate serial projections after partial and full window acceptance.
 
@@ -41,7 +41,7 @@ The hardware harness inverts both permutations and compares every word of each t
 
 ## Verification experts
 
-For five to seven rows the router builds a group across two sets of 32 routes. Each group shares one expert and stores up to four one-based route indices in a 32-bit word. Zero marks an unused byte or a route handled by another group. A fifth match starts another group. Small windows and larger prompt batches retain the per-wave bit masks. Both formats write the original route slots so the weighted reduction order stays fixed.
+For five to seven rows the router builds a group across two sets of 32 routes. Each group shares one expert and stores up to four one-based route indices in a 32-bit word. Zero marks an unused byte or a route handled by another group. A fifth match starts another group. One to four rows use per-wave bit masks. For eight to ten verifier rows the worker reuses the prompt planner. A 32-bit word holds the group size modulo four and up to three ten-bit route indices after the leading route. All three formats write the original route slots so the weighted reduction order stays fixed.
 
 On the base verifier the last gate/up reduction also applies the right scales, SiLU product, down input scales and normalized H128. The down projection reads this rotated scratch directly. The serial and adapter paths still materialize the intermediate activations. The BF16 router stores 32-column tiles across all 256 outputs, with the original per-lane accumulation order.
 

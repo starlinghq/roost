@@ -8,6 +8,11 @@ internal static class MixerTests
 {
     internal static void Run(HipSession gpu, string checkpoint)
     {
+        foreach (int width in new[] { 512, 2048, 4096 })
+        {
+            CheckDraft(gpu, width);
+        }
+
         using var file = new HgnFile(checkpoint);
         foreach (bool down in new[] { false, true })
         {
@@ -109,6 +114,62 @@ internal static class MixerTests
 
                 return (main, extra);
             }
+        }
+    }
+
+    // Round the original Q8 codes on the CPU and use the existing full
+    // kernel as a bitwise reference for the compact projection.
+    private static void CheckDraft(HipSession gpu, int width)
+    {
+        const int Outputs = 64, Rows = 3;
+        var rng = new Random(width);
+        int stride = width + (width / 16);
+        byte[] source = new byte[Outputs * stride];
+        rng.NextBytes(source);
+        for (int i = 0; i < Outputs; ++i)
+        {
+            var tail = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Half>(
+                source.AsSpan((i * stride) + width, width / 16));
+            for (int j = 0; j < tail.Length; ++j)
+            {
+                tail[j] = (Half)(rng.NextSingle() - 0.5f);
+            }
+        }
+
+        byte[] compact = Qwen4.PackDraft(source, Outputs, width);
+        for (int i = 0; i < Outputs; ++i)
+        {
+            var codes = source.AsSpan(i * stride, width);
+            for (int j = 0; j < codes.Length; ++j)
+            {
+                codes[j] = (byte)(17 * Math.Round(codes[j] / 17.0));
+            }
+        }
+
+        float[] x = [.. Enumerable.Range(0, Rows * width).Select(_ => rng.NextSingle() - 0.5f)];
+        var inputs = gpu.Allocate((ulong)x.Length, DType.F32);
+        gpu.Upload<float>(inputs, x);
+        var expected = Evaluate("mtp_linear", source);
+        var actual = Evaluate("mtp_compact", compact);
+        if (!Array.TrueForAll(actual, float.IsFinite) || !expected.AsSpan().SequenceEqual(actual))
+        {
+            throw new InvalidDataException($"Compact draft projection differs at width {width}.");
+        }
+
+        Console.WriteLine($"PASS: compact projection width={width}, rows={Rows}.");
+
+        float[] Evaluate(string function, byte[] packed)
+        {
+            var data = gpu.Allocate((ulong)packed.Length, DType.U8);
+            gpu.Upload<byte>(data, packed);
+            var results = gpu.Allocate(Rows * Outputs, DType.F32);
+            gpu.Enqueue(gpu.Lookup(function), Outputs / 8, Rows, new Qwen4.Step
+            {
+                A = inputs.Address, B = data.Address, C = results.Address, X = width, Y = Outputs, T = Rows,
+            });
+            float[] values = new float[Rows * Outputs];
+            gpu.Download<float>(results, values);
+            return values;
         }
     }
 }

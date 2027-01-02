@@ -9,14 +9,15 @@ internal sealed partial class Qwen4
     private const string DraftLayer = "mtp.layers.0.";
     private readonly bool _hasDraft;
     private const int IndexedTokens = 98304;
-    private const int Candidates = IndexedTokens / 128;
-    private readonly bool _useDraftIndex = Environment.GetEnvironmentVariable("ROOST_STRIX_DRAFT_VOCAB") == "indexed-98304";
+    internal bool CompactDraft { get; } = Strix.Qwen4Assets.CompactDraft;
+    private int Candidates => IndexedTokens / (CompactDraft ? 256 : 128);
+    private readonly bool _useDraftIndex = Environment.GetEnvironmentVariable("ROOST_STRIX_DRAFT_VOCAB") is "indexed-98304" or "compact-98304";
     private readonly int _draftVocab = Environment.GetEnvironmentVariable("ROOST_STRIX_DRAFT_VOCAB") switch
     {
         "16384" => 16384,
         "32768" => 32768,
         "65536" => 65536,
-        "98304" or "indexed-98304" => IndexedTokens,
+        "98304" or "indexed-98304" or "compact-98304" => IndexedTokens,
         _ => Vocab,
     };
     private bool _speculate, _drafting, _verifying;
@@ -57,7 +58,9 @@ internal sealed partial class Qwen4
             return values;
         }
 
-        void Load(string name, uint type, params int[] shape)
+        void Load(string name, uint type, params int[] shape) => Upload(name, type, shape, compact: false);
+
+        void Upload(string name, uint type, int[] shape, bool compact)
         {
             string key = name + ".weight";
             var entry = draft[key];
@@ -77,6 +80,11 @@ internal sealed partial class Qwen4
                 PackMixer(bytes, shape[0], shape[1]);
             }
 
+            if (compact)
+            {
+                bytes = PackDraft(bytes, shape[0], shape[1]);
+            }
+
             var device = _gpu.Allocate((ulong)bytes.Length, DType.U8);
             _gpu.Upload<byte>(device, bytes);
             if (type == 5 && shape is [256, var n, var k])
@@ -92,7 +100,7 @@ internal sealed partial class Qwen4
 
         void Dense(string name, int n, int k)
         {
-            Load(name, 7, n, k);
+            Upload(name, 7, [n, k], CompactDraft);
             _draftShapes.Add(name, (k, n, false));
         }
 
@@ -165,10 +173,38 @@ internal sealed partial class Qwen4
         }
     }
 
+    // After the ordinary pair transpose, two adjacent Q8 codes share
+    // a scale and offset. Each nibble reconstructs a multiple of 17.
+    // Only the optional drafter uses these weights.
+    internal static byte[] PackDraft(ReadOnlySpan<byte> source, int rows, int width)
+    {
+        if (rows < 1 || width is not (512 or 2048 or 4096) || source.Length != (long)rows * (width + (width / 16)))
+        {
+            throw new InvalidDataException("Invalid draft matrix geometry.");
+        }
+
+        int tail = width / 16;
+        int stride = (width / 2) + tail;
+        byte[] packed = GC.AllocateUninitializedArray<byte>(checked(rows * stride));
+        for (int row = 0; row < rows; ++row)
+        {
+            var input = source.Slice(row * (width + tail), width + tail);
+            var output = packed.AsSpan(row * stride, stride);
+            for (int j = 0; j < width; j += 2)
+            {
+                output[j / 2] = (byte)(((input[j] + 8) / 17) | (((input[j + 1] + 8) / 17) << 4));
+            }
+
+            input[width..].CopyTo(output[(width / 2)..]);
+        }
+
+        return packed;
+    }
+
     private void DraftProject(string name, DeviceSpan input, DeviceSpan output)
     {
         var (k, n, experts) = _draftShapes[name];
-        Run(experts ? "mtp_experts" : "mtp_linear", experts ? n : n / 8,
+        Run(experts ? "mtp_experts" : CompactDraft ? "mtp_compact" : "mtp_linear", experts ? n : n / 8,
             input, _weights[name + ".weight"], output, _expertIds, x: k, y: n);
     }
 
@@ -184,7 +220,7 @@ internal sealed partial class Qwen4
         // to carry the 256 local softmax sums into the winner reduction.
         var mass = confidence ? _best : default;
         bool compact = _drafting && _useDraftIndex;
-        int blocks = compact ? Candidates / 256 : 256;
+        int blocks = compact ? (Candidates + 255) / 256 : 256;
         Run("top_one", blocks, _logits, compact ? _qkv : default, _best, _ids, mass, x: vocabulary);
         Run("top_one", 1, _best, _ids, default, _winner, mass, x: blocks);
     }
@@ -272,7 +308,7 @@ internal sealed partial class Qwen4
                 // _qkv maps compact scores back to IDs for the draft reduction.
                 Run("head_query", 2, _mixed, head.Left, _rotated, _gate);
                 Run("head_screen", IndexedTokens / 8, _draftSigns, _gate, head.Right, _partial);
-                Run("head_select", Candidates / 8, _partial, _qkv, x: Candidates);
+                Run(CompactDraft ? "head_select256" : "head_select", Candidates / 8, _partial, _qkv, x: Candidates);
                 Run("head_rerank", Candidates / 8, _draftVectors, _rotated, head.Right, _qkv, _logits, x: IndexedTokens);
                 vocabulary = Candidates;
             }
@@ -334,6 +370,7 @@ internal sealed partial class Qwen4
         int previous = _last;
         inputs[0] = first;
         width = inputs.Length;
+        float prefix = 1f;
         for (int i = 1; i < inputs.Length; ++i)
         {
             bool more = calibration is not null && i + 1 < inputs.Length;
@@ -349,10 +386,23 @@ internal sealed partial class Qwen4
 
             if (more && calibration is not null)
             {
-                // Use the checkpoint's estimate for the most recent proposal.
-                // Keep that proposal. Only the target chooses output IDs.
-                int bin = Math.Clamp((int)(_confidence * calibration.Length), 0, calibration.Length - 1);
-                if (calibration[bin] < 0.75f)
+                // The smaller shortlist changes the normalization. Discount
+                // later guesses by the confidence in the preceding prefix.
+                // Keep the last proposal in every case. Only the target
+                // selects emitted tokens. Sampling keeps its own calibration.
+                bool stop;
+                if (CompactDraft && ReferenceEquals(calibration, _calibration))
+                {
+                    stop = _confidence * prefix * MathF.Sqrt(prefix) < 0.6f;
+                    prefix *= _confidence;
+                }
+                else
+                {
+                    int bin = Math.Clamp((int)(_confidence * calibration.Length), 0, calibration.Length - 1);
+                    stop = calibration[bin] < 0.75f;
+                }
+
+                if (stop)
                 {
                     width = i + 1;
                     break;

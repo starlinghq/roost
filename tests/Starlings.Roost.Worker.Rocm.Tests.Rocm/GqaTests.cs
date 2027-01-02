@@ -30,7 +30,7 @@ internal static class GqaTests
         var dots = gpu.Allocate(16 * 2080 * Qwen4.VerifyRows, DType.F32);
         var dotKernel = gpu.Lookup("attention_dots");
         var valueKernel = gpu.Lookup("attention_values");
-        foreach (var (position, rows) in new[] { (0, 1), (14, 3), (30, 7), (64, 4), (256, 1), (512, 4), (1024, 4), (0, 512), (1539, 512), (2039, 64), (2048, 7), (2051, 3), (2054, 1), (12512, 512), (4097, 4), (12000, 1) })
+        foreach (var (position, rows) in new[] { (0, 1), (14, 3), (30, 7), (64, 4), (256, 1), (512, 4), (1024, 4), (0, 512), (1539, 512), (2039, 64), (2048, 7), (2051, 3), (2054, 1), (12512, 512), (4097, 4), (12000, 1), (2043, 10), (129, 8), (4097, 9), (Capacity - 10, 10) })
         {
             int[] selected = new int[513 * rows];
             for (int r = 0; r < rows; ++r)
