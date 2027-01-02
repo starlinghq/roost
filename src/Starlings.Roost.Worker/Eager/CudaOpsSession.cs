@@ -124,7 +124,7 @@ public sealed unsafe partial class CudaOpsSession : IDisposable
     /// <summary>The device's SM.</summary>
     public int Sm { get; }
 
-    /// <summary>The compute stream every kernel runs on.</summary>
+    /// <summary>The compute stream for eager execution and graph replay.</summary>
     public nint Stream { get; }
 
     /// <summary>The device plan region and its pinned host mirror for the current step (see <see cref="SetStepTables"/>).</summary>
@@ -206,7 +206,7 @@ public sealed unsafe partial class CudaOpsSession : IDisposable
         return kernel;
     }
 
-    /// <summary>Runs a kernel on the compute stream, preparing its workspace and plan first.</summary>
+    /// <summary>Runs a kernel, preparing its workspace and plan first.</summary>
     /// <typeparam name="T">The op's params struct.</typeparam>
     /// <param name="kernel">The variant.</param>
     /// <param name="parameters">The filled params.</param>
@@ -227,11 +227,12 @@ public sealed unsafe partial class CudaOpsSession : IDisposable
             Recording?.Count(kernel.Op);
         }
 
+        nint stream = Recording?.CaptureStream(kernel.VariantId, parameters, shapeKey) ?? Stream;
         fixed (T* p = &parameters)
         {
             if (kernel.Workspace == 0)
             {
-                Check(kernel, "run", (int)kernel.RunKernel(_context, p, null, Stream));
+                Check(kernel, "run", (int)kernel.RunKernel(_context, p, null, stream));
                 return;
             }
 
@@ -257,7 +258,7 @@ public sealed unsafe partial class CudaOpsSession : IDisposable
 
             fixed (Workspace* w = &entry.Value)
             {
-                Check(kernel, "run", (int)kernel.RunKernel(_context, p, w, Stream));
+                Check(kernel, "run", (int)kernel.RunKernel(_context, p, w, stream));
             }
         }
     }

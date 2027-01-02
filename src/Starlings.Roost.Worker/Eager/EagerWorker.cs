@@ -116,6 +116,7 @@ public sealed unsafe class EagerWorker : IDisposable
         _session = new CudaOpsSession(registry, _context, Sm, _allocator, _streams.Compute)
         {
             UseChunkedGdnPrefill = options.ChunkedGdnEnabled,
+            CaptureStreams = _streams,
         };
         _layout = model.Layout(options.MaxTokens, options.MaxSequences, options.MaxKvBlocks);
         if (model is IFixedDecodeModel && Sm == 86 && !options.ChunkedGdnEnabled &&
