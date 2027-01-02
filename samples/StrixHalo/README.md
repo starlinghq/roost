@@ -91,9 +91,20 @@ options = dict(
     temperature=0,
     max_tokens=1024,
     chat_template_kwargs={"enable_thinking": True},
-    response_format={"type": "json_object"},
+    response_format={
+        "type": "json_schema",
+        "json_schema": {
+            "name": "discount",
+            "schema": {
+                "type": "object",
+                "properties": {"total": {"type": "integer"}},
+                "required": ["total"],
+                "additionalProperties": False,
+            },
+        },
+    },
 )
-question = "Apply a 12% discount to 12500 cents. Return the final integer cents in total."
+question = "Apply 12% off 12500 cents. Return integer cents in total."
 reply = post(dict(options, messages=[{"role": "user", "content": question}], roost_feedback=True))
 expected = 12500 * 88 // 100
 for attempt in range(2):
