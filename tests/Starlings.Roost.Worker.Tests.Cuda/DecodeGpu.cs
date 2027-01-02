@@ -253,8 +253,9 @@ internal static unsafe class DecodeGpu
     // scratch on another request, change the page mapping, then reload the weights.
     private static int CheckDecodeGraph(EagerStepExecutor reference, EagerWorkerOptions options, KernelManifest manifest, string path, LockedFile locked)
     {
+        const long Budget = 4L << 30;
         var model = new Qwen35EagerModel();
-        using var candidate = new EagerStepExecutor(model, options, manifest, path, locked);
+        using var candidate = new EagerStepExecutor(model, options with { BudgetBytes = Budget }, manifest, path, locked);
         if (candidate.OpenDevice(0, new byte[16]) != Starlings.Roost.Transport.HandshakeReject.None ||
             candidate.LoadWeights() != Starlings.Roost.Transport.HandshakeReject.None)
         {
@@ -267,7 +268,7 @@ internal static unsafe class DecodeGpu
         var result = new byte[StepResultWriter.SizeFor(1, 1)];
         ulong step = 0;
         var pattern = Prompts.All[2].Ids;
-        foreach (int length in new[] { 13, 47, 15 })
+        foreach (int length in new[] { 45, 63, 15 })
         {
             if (length == 15)
             {
@@ -284,14 +285,25 @@ internal static unsafe class DecodeGpu
             for (int i = 0; i < 7; i++)
             {
                 int count = (position + input.Length + model.BlockSize - 1) / model.BlockSize;
-                int[] pages = [.. Enumerable.Range(0, count).Select(j => length == 47 ? options.AttentionBlocks - 1 - j : j)];
+                int[] pages = [.. Enumerable.Range(0, count).Select(j => length == 63 ? options.AttentionBlocks - 1 - j : j)];
                 var row = new TestSequence((ulong)length, input, position, pages, 0) { MaxNewTokensLeft = 8 };
                 var plan = PlanWriter.Write(++step, 2, row);
+                // Both prefills use the same GEMM bucket. Leave 256 KiB free, less than the
+                // 18 * 20,992 bytes of extra native recurrent scratch the second one needs.
+                using var pressure = length == 63 && i == 0 && worker.Session.DecodeReplays > 0
+                    ? worker.Allocator.Allocate(Budget - worker.Allocator.AllocatedBytes - (256 << 10), "test pressure")
+                    : null;
                 if (reference.Execute(plan, result).Fault != FaultClass.None || candidate.Execute(plan, result).Fault != FaultClass.None ||
                     oracle.LastOutput!.Tokens[0] != worker.LastOutput!.Tokens[0] ||
                     !MemoryMarshal.AsBytes(oracle.LastOutput.Logits!.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(worker.LastOutput.Logits!.AsSpan())))
                 {
                     Console.WriteLine($"FAIL decode graph logits or ID at step {step}");
+                    return 1;
+                }
+
+                if (pressure is not null && worker.Allocator.Report().Any(static item => item.Purpose == "decode graph reserve"))
+                {
+                    Console.WriteLine("FAIL optional graph retained under workspace pressure");
                     return 1;
                 }
 
@@ -303,7 +315,9 @@ internal static unsafe class DecodeGpu
         bool supported = worker.Sm == 86 && worker.Session.ChosenVariants
             .Where(static v => v.Op != OpId.PagedAttention)
             .All(v => worker.Library.Kernels.Any(k => k.VariantId == v.Variant && (k.Flags & VariantTraits.GraphCapturable) != 0));
-        long expected = supported ? 14 : 0;
+        // Each of three batches warms, captures, then replays four steps. The longer prefill
+        // replaces captured scratch, and the final batch follows a weight reload.
+        long expected = supported ? 12 : 0;
         long replays = worker.Session.DecodeReplays;
         var allocations = worker.Allocator.Report();
         bool accounted = allocations.Sum(static x => x.Bytes) == worker.Allocator.AllocatedBytes &&

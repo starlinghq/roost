@@ -18,6 +18,7 @@ public sealed unsafe partial class CudaOpsSession
 {
     private DecodeGraph? _decode;
     private bool _warming;
+    private bool _replaying;
     private bool _unsupported;
 
     /// <summary>Single-token forwards replayed, excluding warm-up and initial capture.</summary>
@@ -72,7 +73,9 @@ public sealed unsafe partial class CudaOpsSession
             }
             else
             {
+                _replaying = true;
                 _decode.Replay(input.KvBlocks);
+                _replaying = false;
                 DecodeReplays++;
             }
         }
@@ -87,6 +90,7 @@ public sealed unsafe partial class CudaOpsSession
     internal void ResetDecode()
     {
         _warming = false;
+        _replaying = false;
         _unsupported = false;
         Recording = null;
         if (_decode is not null)
@@ -94,6 +98,10 @@ public sealed unsafe partial class CudaOpsSession
             _decode.Dispose();
             _allocator.ReleaseDecodeGraph();
             _decode = null;
+            foreach (var entry in _workspaces.Values)
+            {
+                entry.Captured = false;
+            }
         }
     }
 

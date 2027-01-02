@@ -303,12 +303,22 @@ public sealed unsafe partial class CudaOpsSession : IDisposable
         if (entry.Captured)
         {
             ResetDecode();
-            entry.Captured = false;
         }
 
         // In-flight kernels may still read the old buffers.
         CudaCheck.Runtime(CudaRuntime.cudaStreamSynchronize(Stream), "cudaStreamSynchronize");
-        entry.Reset(_allocator, sizes);
+        try
+        {
+            entry.Reset(_allocator, sizes);
+        }
+        catch (DeviceMemoryException) when (_decode is not null && Recording is null && !_replaying)
+        {
+            // An eager shape can need the optional graph's budget. Only repeat this allocation,
+            // never the forward or any of the state updates that preceded it.
+            ResetDecode();
+            entry.Reset(_allocator, sizes);
+        }
+
         return entry;
     }
 

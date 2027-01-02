@@ -46,8 +46,8 @@ public readonly unsafe partial struct CudaOps
         var kernel = s.Kernel(OpId.GatedDeltaRule, a.DType, preferred: table != 0 ? ChunkVariant : recurrent);
 
         // All layers see the same packed sequence boundaries. Replan on the next step, reusing one
-        // growable workspace across lengths. Keep decode pointers stable as prefill scratch grows.
-        s.Launch(kernel, ref p, PlanScope.PerStep, a.Tokens == 1 ? 1 : 0);
+        // growable workspace across lengths. The recurrent variant has no plan.
+        s.Launch(kernel, ref p, PlanScope.PerStep);
     }
 
     internal static nint ChunkTable(in GatedDeltaRuleArgs a, (nint Device, nint Host, long Bytes) tables)
