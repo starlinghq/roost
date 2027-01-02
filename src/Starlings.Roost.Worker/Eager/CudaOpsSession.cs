@@ -94,9 +94,26 @@ public sealed unsafe class CudaOpsSession : IDisposable
             Layout = TensorLayout.RowMajor,
             RequiredFlags = VariantTraits.Deterministic | VariantTraits.BatchInvariant,
         }).FirstOrDefault(static k => k.VariantId == "argmax-roost")?.VariantId;
+
+        // Only SM86 has been verified against recurrent AOT. Older libraries can lack this registration.
+        if (sm == 86)
+        {
+            RecurrentPrefillVariant = registry.Find(new KernelRequirement
+            {
+                Op = OpId.GatedDeltaRule,
+                Sm = sm,
+                Activation = DType.BF16,
+                Layout = TensorLayout.RowMajor,
+                HeadDim = 128,
+                GroupSize = 1,
+                RequiredFlags = VariantTraits.Deterministic | VariantTraits.BatchInvariant,
+            }).FirstOrDefault(static k => k.VariantId == "gated-delta-rule-recurrent-cuda")?.VariantId;
+        }
     }
 
     internal string? ArgmaxVariant { get; }
+
+    internal string? RecurrentPrefillVariant { get; }
 
     internal bool UseChunkedGdnPrefill { get; init; }
 
