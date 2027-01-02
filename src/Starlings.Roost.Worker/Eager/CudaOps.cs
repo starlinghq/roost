@@ -107,6 +107,7 @@ public readonly unsafe partial struct CudaOps : IRoostOps
     public static void PagedAttention(in PagedAttentionArgs a)
     {
         var s = CudaOpsSession.Current;
+        s.Recording?.BeforeAttention(a);
         var mode = a.Tokens > a.Batch ? AttentionMode.Prefill : AttentionMode.Decode;
         var p = new PagedAttentionParams
         {
@@ -142,6 +143,7 @@ public readonly unsafe partial struct CudaOps : IRoostOps
             ref p,
             PlanScope.PerStep,
             key);
+        s.Recording?.Begin();
     }
 
     /// <inheritdoc/>

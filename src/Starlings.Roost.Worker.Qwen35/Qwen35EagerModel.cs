@@ -12,7 +12,7 @@ namespace Starlings.Roost.Worker.Qwen35;
 /// weight map, layout offsets and the call into <c>Qwen35Model.Forward</c>, which runs the generated code directly on the
 /// backend. This is what the packaged worker (<c>roost-worker</c>, R-062) serves for the model id <see cref="ModelId"/>.
 /// </summary>
-public sealed class Qwen35EagerModel : IEagerModel
+public sealed class Qwen35EagerModel : IFixedDecodeModel
 {
     private static readonly string[] PlanInputNames = ["Ids", "Positions", "SlotMapping", "QIndptr", "KvIndptr", "KvIndices", "KvLastPageLength", "Rows", "StateSlots", "CuSeqlens"];
 

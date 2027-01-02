@@ -7,6 +7,7 @@ using Starlings.Roost.Cuda;
 using Starlings.Roost.Kernels;
 using Starlings.Roost.Plans;
 using Starlings.Roost.Worker.Eager;
+using Starlings.Roost.Worker.Qwen35;
 using Starlings.Roost.Worker.Tests.Support;
 using Starlings.Roost.Worker.Weights;
 
@@ -235,7 +236,8 @@ internal static unsafe class DecodeGpu
         Console.WriteLine($"dump written to {outPath}");
         if (failures == 0)
         {
-            failures += CheckGreedyIds(model, options, manifest, Path.Combine(ckpt, Weights), locked, dump);
+            failures += CheckGreedyIds(new Qwen35EagerModel(), options, manifest, Path.Combine(ckpt, Weights), locked, dump);
+            failures += CheckDecodeGraph(executor, options, manifest, Path.Combine(ckpt, Weights), locked);
         }
 
         if (checkChunks && failures == 0)
@@ -247,9 +249,87 @@ internal static unsafe class DecodeGpu
         return failures == 0 ? 0 : 1;
     }
 
+    // Keep an eager probe as the oracle. Cross a KV page boundary during replay, grow prefill
+    // scratch on another request, change the page mapping, then reload the weights.
+    private static int CheckDecodeGraph(EagerStepExecutor reference, EagerWorkerOptions options, KernelManifest manifest, string path, LockedFile locked)
+    {
+        const long Budget = 4L << 30;
+        var model = new Qwen35EagerModel();
+        using var candidate = new EagerStepExecutor(model, options with { BudgetBytes = Budget }, manifest, path, locked);
+        if (candidate.OpenDevice(0, new byte[16]) != Starlings.Roost.Transport.HandshakeReject.None ||
+            candidate.LoadWeights() != Starlings.Roost.Transport.HandshakeReject.None)
+        {
+            Console.WriteLine("FAIL opening the decode graph worker");
+            return 1;
+        }
+
+        var worker = candidate.Worker!;
+        var oracle = reference.Worker!;
+        var result = new byte[StepResultWriter.SizeFor(1, 1)];
+        ulong step = 0;
+        var pattern = Prompts.All[2].Ids;
+        foreach (int length in new[] { 45, 63, 15 })
+        {
+            if (length == 15)
+            {
+                worker.LoadWeights(path, locked);
+                if (worker.Allocator.Report().Any(static item => item.Purpose == "decode graph reserve"))
+                {
+                    Console.WriteLine("FAIL graph reservation retained on reload");
+                    return 1;
+                }
+            }
+
+            int position = 0;
+            int[] input = [.. Enumerable.Range(0, length).Select(i => pattern[i % pattern.Length])];
+            for (int i = 0; i < 7; i++)
+            {
+                int count = (position + input.Length + model.BlockSize - 1) / model.BlockSize;
+                int[] pages = [.. Enumerable.Range(0, count).Select(j => length == 63 ? options.AttentionBlocks - 1 - j : j)];
+                var row = new TestSequence((ulong)length, input, position, pages, 0) { MaxNewTokensLeft = 8 };
+                var plan = PlanWriter.Write(++step, 2, row);
+                // Both prefills use the same GEMM bucket. Leave 256 KiB free, less than the
+                // 18 * 20,992 bytes of extra native recurrent scratch the second one needs.
+                using var pressure = length == 63 && i == 0 && worker.Session.DecodeReplays > 0
+                    ? worker.Allocator.Allocate(Budget - worker.Allocator.AllocatedBytes - (256 << 10), "test pressure")
+                    : null;
+                if (reference.Execute(plan, result).Fault != FaultClass.None || candidate.Execute(plan, result).Fault != FaultClass.None ||
+                    oracle.LastOutput!.Tokens[0] != worker.LastOutput!.Tokens[0] ||
+                    !MemoryMarshal.AsBytes(oracle.LastOutput.Logits!.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(worker.LastOutput.Logits!.AsSpan())))
+                {
+                    Console.WriteLine($"FAIL decode graph logits or ID at step {step}");
+                    return 1;
+                }
+
+                if (pressure is not null && worker.Allocator.Report().Any(static item => item.Purpose == "decode graph reserve"))
+                {
+                    Console.WriteLine("FAIL optional graph retained under workspace pressure");
+                    return 1;
+                }
+
+                position += input.Length;
+                input = [oracle.LastOutput.Tokens[0]];
+            }
+        }
+
+        bool supported = worker.Sm == 86 && worker.Session.ChosenVariants
+            .Where(static v => v.Op != OpId.PagedAttention)
+            .All(v => worker.Library.Kernels.Any(k => k.VariantId == v.Variant && (k.Flags & VariantTraits.GraphCapturable) != 0));
+        // Each of three batches warms, captures, then replays four steps. The longer prefill
+        // replaces captured scratch, and the final batch follows a weight reload.
+        long expected = supported ? 12 : 0;
+        long replays = worker.Session.DecodeReplays;
+        var allocations = worker.Allocator.Report();
+        bool accounted = allocations.Sum(static x => x.Bytes) == worker.Allocator.AllocatedBytes &&
+            allocations.Any(static x => x.Purpose == "decode graph reserve") == supported;
+        Console.WriteLine($"decode graph: {step} ID and logit matches, replays={replays}, expected={expected}, accounted={accounted}");
+        return replays == expected && oracle.Session.DecodeReplays == 0 && accounted &&
+            worker.Session.Launches[OpId.Embedding] == (long)step && worker.Session.Launches[OpId.PagedAttention] == 6 * (long)step ? 0 : 1;
+    }
+
     // The traced run keeps all logits and uses CpuOps.Argmax. Replay through the normal serving path, which
     // should download only ids with the new kernel and still work with a verified pre-Argmax library.
-    private static int CheckGreedyIds(ProbedQwen35EagerModel model, EagerWorkerOptions options, KernelManifest manifest, string path, LockedFile locked, Dump reference)
+    private static int CheckGreedyIds(Qwen35EagerModel model, EagerWorkerOptions options, KernelManifest manifest, string path, LockedFile locked, Dump reference)
     {
         using var executor = new EagerStepExecutor(model, options with { KeepLogits = false }, manifest, path, locked);
         if (executor.OpenDevice(0, new byte[16]) != Starlings.Roost.Transport.HandshakeReject.None ||
