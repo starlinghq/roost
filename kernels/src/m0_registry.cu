@@ -101,6 +101,8 @@ const RoostOpEntry kEntries[] = {
           roost_gemm_workspace),
     Entry(ROOST_OP_LM_HEAD, kPlannedGemm, "lm-head-cublaslt", sizeof(RoostLmHeadParams), WithWeights(Row(kAct16, 0, 16), kAct16), roost_lm_head_run,
           roost_lm_head_plan, roost_lm_head_workspace),
+    Entry(ROOST_OP_ARGMAX, kElementwise, "argmax-roost", sizeof(RoostArgmaxParams),
+          Row(Bit(ROOST_DTYPE_F32), 0, 4), roost_argmax_run),
 };
 
 }  // namespace
