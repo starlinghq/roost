@@ -40,7 +40,7 @@ public sealed record EagerWorkerOptions
     /// <summary>The most device bytes the worker may allocate; 0 means the device's capacity.</summary>
     public long BudgetBytes { get; init; }
 
-    /// <summary>Copy each step's selected logits rows to <see cref="EagerStepOutput.Logits"/> (they are copied to the host for the argmax anyway).</summary>
+    /// <summary>Download the selected logits rows for host argmax and retain them in <see cref="EagerStepOutput.Logits"/>.</summary>
     public bool KeepLogits { get; init; }
 }
 
@@ -59,8 +59,8 @@ public sealed record EagerStepOutput(int[] Tokens, float[]? Logits, DeviceTiming
 /// A step runs, in order: the plan is checked on the host (<see cref="StepPlanReader"/>); the model's plan inputs are
 /// written into a pinned mirror and copied to the device on the copy stream; the compute stream waits for the copy,
 /// clears the recurrent state of every sequence that starts at position 0, and runs the forward; the copy stream waits
-/// for the forward and brings the selected logits rows back; the argmax runs on the host over that copy (no argmax kernel
-/// is registered yet; the fused sampler is R-042). Call it from one thread.
+/// for the compute stream and downloads the winning ids. When keeping logits or using a library without device Argmax,
+/// the worker downloads the selected rows and runs the reference argmax on the host. Call it from one thread.
 /// </remarks>
 public sealed unsafe class EagerWorker : IDisposable
 {
@@ -77,7 +77,8 @@ public sealed unsafe class EagerWorker : IDisposable
     private readonly PinnedBuffer _planHost;
     private readonly DeviceBuffer _stateBuffer;
     private readonly DeviceSpan[] _state;
-    private readonly PinnedBuffer _logitsHost;
+    private readonly DeviceBuffer? _tokenIds;
+    private readonly PinnedBuffer _download;
     private DeviceSpan[] _weights = [];
     private LoadedWeights? _loaded;
     private bool _disposed;
@@ -124,7 +125,16 @@ public sealed unsafe class EagerWorker : IDisposable
         _arena = _allocator.Allocate(_layout.ArenaBytes, "activation arena");
         _planRegion = _allocator.Allocate(_layout.PlanBytes, "plan region");
         _planHost = _allocator.AllocatePinned(_layout.PlanBytes, "plan mirror");
-        _logitsHost = _allocator.AllocatePinned((long)_layout.MaxSelected * model.VocabSize * sizeof(float), "logits download");
+        if (!options.KeepLogits && _session.ArgmaxVariant is not null)
+        {
+            long bytes = (long)Limits.MaxSelected * sizeof(int);
+            _tokenIds = _allocator.Allocate(bytes, "greedy token ids");
+            _download = _allocator.AllocatePinned(bytes, "token id download");
+        }
+        else
+        {
+            _download = _allocator.AllocatePinned((long)Limits.MaxSelected * model.VocabSize * sizeof(float), "logits download");
+        }
         long total = 0;
         var offsets = new long[model.StateSlots.Count];
         for (int i = 0; i < offsets.Length; i++)
@@ -200,6 +210,12 @@ public sealed unsafe class EagerWorker : IDisposable
             throw new InvalidOperationException("the weights are not loaded");
         }
 
+        int selected = plan.Selected;
+        if (selected > Limits.MaxSelected)
+        {
+            throw new PlanRejectedException(PlanRejection.TooLarge, $"the download buffer holds {Limits.MaxSelected} rows, requested {selected}");
+        }
+
         _allocator.Select();
         using var bound = _session.Bind();
         var clock = Stopwatch.StartNew();
@@ -229,7 +245,6 @@ public sealed unsafe class EagerWorker : IDisposable
             }
         }
 
-        int selected = plan.Selected;
         var input = new EagerForward(
             _arena.Span(DType.U8, _layout.ArenaBytes),
             _planRegion.Span(DType.U8, _layout.PlanBytes),
@@ -246,34 +261,54 @@ public sealed unsafe class EagerWorker : IDisposable
         clock.Restart();
         _model.Forward<TOps>(in input);
 
-        // Logits back on the copy stream, after the forward.
+        // The existing event orders the download after both the forward and any device-side reduction.
         var logits = _model.Logits(in input);
-        long logitBytes = (long)selected * _model.VocabSize * sizeof(float);
+        nint source = logits.Address;
+        long bytesToCopy = (long)selected * _model.VocabSize * sizeof(float);
+        if (_tokenIds is not null && selected > 0)
+        {
+            CudaOps.Argmax(new ArgmaxArgs
+            {
+                Logits = logits,
+                Ids = _tokenIds.Span(DType.I32, selected),
+                Rows = selected,
+                Vocab = _model.VocabSize,
+            });
+            source = _tokenIds.Address;
+            bytesToCopy = (long)selected * sizeof(int);
+        }
+
         _streams.CopyWaitsForCompute();
-        CudaCheck.Runtime(CudaRuntime.cudaMemcpyAsync((void*)_logitsHost.Address, (void*)logits.Address, (nuint)logitBytes, CudaRuntime.cudaMemcpyDeviceToHost, _streams.Copy), "cudaMemcpyAsync(logits)");
+        CudaCheck.Runtime(CudaRuntime.cudaMemcpyAsync((void*)_download.Address, (void*)source, (nuint)bytesToCopy, CudaRuntime.cudaMemcpyDeviceToHost, _streams.Copy), "cudaMemcpyAsync(greedy result)");
         _streams.Synchronize();
         ulong forwardNs = Ns(clock);
 
-        // Greedy argmax on the host over the downloaded rows.
+        // ForwardNs includes device selection and transfer. SampleNs covers the remaining host work.
         clock.Restart();
         var tokens = new int[selected];
-        fixed (int* pinnedIds = tokens)
+        if (_tokenIds is not null)
         {
-            CpuOps.Argmax(new ArgmaxArgs
+            new ReadOnlySpan<int>((void*)_download.Address, selected).CopyTo(tokens);
+        }
+        else
+        {
+            fixed (int* pinnedIds = tokens)
             {
-                Logits = new DeviceSpan { Address = _logitsHost.Address, Length = (ulong)selected * (ulong)_model.VocabSize, Dtype = DType.F32 },
-                Ids = new DeviceSpan { Address = (nint)pinnedIds, Length = (ulong)selected, Dtype = DType.I32 },
-                Rows = selected,
-                Vocab = _model.VocabSize,
-                Stride = _model.VocabSize,
-            });
+                CpuOps.Argmax(new ArgmaxArgs
+                {
+                    Logits = new DeviceSpan { Address = _download.Address, Length = (ulong)selected * (ulong)_model.VocabSize, Dtype = DType.F32 },
+                    Ids = new DeviceSpan { Address = (nint)pinnedIds, Length = (ulong)selected, Dtype = DType.I32 },
+                    Rows = selected,
+                    Vocab = _model.VocabSize,
+                });
+            }
         }
 
         float[]? kept = null;
         if (_options.KeepLogits)
         {
             kept = new float[(long)selected * _model.VocabSize];
-            new ReadOnlySpan<float>((void*)_logitsHost.Address, kept.Length).CopyTo(kept);
+            new ReadOnlySpan<float>((void*)_download.Address, kept.Length).CopyTo(kept);
         }
 
         ulong sampleNs = Ns(clock);
@@ -297,7 +332,8 @@ public sealed unsafe class EagerWorker : IDisposable
         _context.Dispose();
         _library.Dispose();
         _loaded?.Dispose();
-        _logitsHost.Dispose();
+        _download.Dispose();
+        _tokenIds?.Dispose();
         _planHost.Dispose();
         _stateBuffer.Dispose();
         _planRegion.Dispose();

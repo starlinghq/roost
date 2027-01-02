@@ -19,7 +19,7 @@ namespace Starlings.Roost.Worker.Eager;
 /// <item><description>PagedAttention sets the mode from the batch (one token per sequence is decode, more is prefill; the generated forward leaves <c>Mode</c> at its default) and reads the batch tables for <c>plan()</c> from the host mirror of the step's plan region.</description></item>
 /// <item><description>LmHead writes float32 logits (C1 and <c>CpuOps</c>), whatever dtype the caller's logits span names; the span's length is taken as Selected * VocabPadded elements.</description></item>
 /// <item><description>GatedDeltaRule runs the recurrent variant for every length (no plan, any token count); the chunked prefill variant is the follow-up that needs a per-step plan.</description></item>
-/// <item><description>Argmax has no kernel in the library: it synchronises the compute stream, copies the logits to the host and runs <see cref="CpuOps.Argmax"/>. The fused GPU sampler is R-042.</description></item>
+/// <item><description>Argmax runs on the compute stream when the library offers the float32 variant. Older libraries use <see cref="CpuOps.Argmax"/> over a host copy. The fused GPU sampler is R-042.</description></item>
 /// <item><description>Sample and GeluAndMul have no kernel yet and report <see cref="Supports"/> false; Sample refuses every call, naming the contract version 4 features (penalties, stop flags, top logprobs, fp32 math) it asked for.</description></item>
 /// </list>
 /// </remarks>
@@ -289,10 +289,25 @@ public readonly unsafe partial struct CudaOps : IRoostOps
     }
 
     /// <inheritdoc/>
-    /// <remarks>Host fallback: see the type remarks.</remarks>
     public static void Argmax(in ArgmaxArgs a)
     {
         var s = CudaOpsSession.Current;
+        if (s.ArgmaxVariant is { } variant)
+        {
+            var p = new ArgmaxParams
+            {
+                StructSize = (uint)sizeof(ArgmaxParams),
+                AbiMinor = (uint)KernelAbi.Minor,
+                Logits = a.Logits,
+                Ids = a.Ids,
+                Rows = (uint)a.Rows,
+                Vocab = (uint)a.Vocab,
+                Stride = (uint)a.Stride,
+            };
+            s.Launch(s.Kernel(OpId.Argmax, DType.F32, preferred: variant), ref p);
+            return;
+        }
+
         int stride = a.Stride == 0 ? a.Vocab : a.Stride;
         long elements = ((long)(a.Rows - 1) * stride) + a.Vocab;
         long logitBytes = elements * ElementBytes(a.Logits.Dtype);

@@ -84,7 +84,19 @@ public sealed unsafe class CudaOpsSession : IDisposable
         Sm = sm;
         _allocator = allocator;
         Stream = stream;
+
+        // Older verified libraries have no Argmax. Resolve once, before the worker sizes its download buffer.
+        ArgmaxVariant = registry.Find(new KernelRequirement
+        {
+            Op = OpId.Argmax,
+            Sm = sm,
+            Activation = DType.F32,
+            Layout = TensorLayout.RowMajor,
+            RequiredFlags = VariantTraits.Deterministic | VariantTraits.BatchInvariant,
+        }).FirstOrDefault(static k => k.VariantId == "argmax-roost")?.VariantId;
     }
+
+    internal string? ArgmaxVariant { get; }
 
     /// <summary>The session bound to the calling thread.</summary>
     /// <exception cref="InvalidOperationException">No session is bound.</exception>
