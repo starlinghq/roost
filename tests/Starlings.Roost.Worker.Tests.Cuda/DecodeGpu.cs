@@ -305,6 +305,18 @@ internal static unsafe class DecodeGpu
             }
         }
 
+        // These prompts have between 2 and 31 tokens. Only their one-token decode steps can
+        // select the native recurrent kernel. The earlier library always uses AOT.
+        const string Native = "gated-delta-rule-recurrent-cuda";
+        bool expectNative = worker.Sm == 86 && worker.Library.Kernels.Any(static k => k.VariantId == Native)
+            && reference.Prompts.Any(static p => p.Tokens.Length > 1);
+        bool native = worker.Session.ChosenVariants.Any(static v => v.Variant == Native);
+        if (native != expectNative)
+        {
+            Console.WriteLine($"FAIL native recurrent decode={native}, expected={expectNative}");
+            return 1;
+        }
+
         long launches = worker.Session.Launches.GetValueOrDefault(OpId.Argmax);
         Console.WriteLine($"id-only replay: {checkedIds} tokens matched host argmax, device variant present={device}, Argmax launches={launches}");
         return launches == (device ? checkedIds : 0) ? 0 : 1;
@@ -364,7 +376,7 @@ internal static unsafe class DecodeGpu
         bool native = defaults.ChosenVariants.Any(static v => v.Variant == Native);
         bool aot = defaults.ChosenVariants.Any(static v => v.Variant == "gated-delta-rule-recurrent-aot");
         bool optIn = session.ChosenVariants.All(static v => v.Variant != Native);
-        Console.WriteLine($"native recurrent prefill={native}, expected={expected}, AOT decode={aot}, chunk opt-in preserved={optIn}");
+        Console.WriteLine($"native recurrent prefill={native}, expected={expected}, AOT short prefill={aot}, chunk opt-in preserved={optIn}");
         return chunk && decode && original && native == expected && aot && optIn ? 0 : 1;
     }
 
