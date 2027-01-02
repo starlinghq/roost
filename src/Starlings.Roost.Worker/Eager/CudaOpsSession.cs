@@ -54,7 +54,7 @@ internal enum PlanScope
 /// <para>
 /// Workspaces: an op whose registration has a workspace query gets a <see cref="Workspace"/> from the session. Plans
 /// (<c>plan()</c>) run on first use of a shape (cuBLASLt algorithm pinning: Gemm and LmHead, keyed by n, k and the shape
-/// bucket) or once per step (paged attention, whose plan reads the step's batch tables). This breaks the "calls never
+/// bucket) or once per step (paged attention and chunked Gated DeltaNet read the step's batch tables). This breaks the "calls never
 /// allocate" clause of C3 on the first step of each shape: that is the warm-up step graph capture (R-033) removes.
 /// </para>
 /// </remarks>
@@ -97,6 +97,8 @@ public sealed unsafe class CudaOpsSession : IDisposable
     }
 
     internal string? ArgmaxVariant { get; }
+
+    internal bool UseChunkedGdnPrefill { get; init; }
 
     /// <summary>The session bound to the calling thread.</summary>
     /// <exception cref="InvalidOperationException">No session is bound.</exception>
