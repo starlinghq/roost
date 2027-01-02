@@ -5,6 +5,7 @@ using Starlings.Roost.Plans;
 using Starlings.Roost.Transport;
 using Starlings.Roost.Worker.Eager;
 using Starlings.Roost.WorkerHost;
+using Starlings.Weights;
 using Amd = Starlings.Runtime.Rocm.DenseSession;
 using Nvidia = Starlings.Runtime.Cuda.DenseSession;
 
@@ -19,13 +20,25 @@ return WorkerEntry.Run(args, options => new DenseExecutor(new Settings(options[0
 
 internal sealed partial class DenseExecutor(Settings settings) : IStepExecutor
 {
-    private readonly PlanLimits _limits = new(Settings.StepTokens, 1, settings.Blocks, 1,
-        settings.Bundle.Profile.Vocabulary, Settings.Block, settings.Blocks, 0, 0, 1, Sampling: true);
-    private readonly float[] _logits = new float[settings.Bundle.Profile.Vocabulary];
-    private readonly HostSampler _sampler = new(settings.Bundle.Profile.Vocabulary, 1);
+    private readonly PlanLimits _limits = new(Settings.StepTokens, settings.Slots, settings.Blocks, settings.Slots,
+        settings.Bundle.Profile.Vocabulary, Settings.Block, settings.Blocks,
+        settings.Slots > 1 ? settings.Slots : 0, 0, settings.Slots > 1 ? 2 : 1, Sampling: true);
+    private readonly float[] _logits = new float[settings.Bundle.Profile.Vocabulary * settings.Slots];
+    private readonly HostSampler _sampler = new(settings.Bundle.Profile.Vocabulary, settings.Slots);
     private Amd? _amd;
     private Nvidia? _nvidia;
-    private ulong _handle;
+    private readonly string? _mediaRoot = Environment.GetEnvironmentVariable(MediaInput.DirectoryKey);
+    private readonly Slot[] _slots = [.. Enumerable.Range(0, settings.Slots).Select(_ => new Slot())];
+
+    private sealed class Slot
+    {
+        internal Queue<MediaInput> Items = new();
+        internal GemmaMedia? Current;
+        internal int Deferred;
+        internal bool DeviceGreedy;
+        internal ulong Handle;
+    }
+
     public WorkerIdentity Identity => new(KernelAbi.Version, settings.Identity,
         [.. Convert.FromHexString(settings.Bundle.ModelSha256)]);
 
@@ -67,11 +80,11 @@ internal sealed partial class DenseExecutor(Settings settings) : IStepExecutor
             int length = settings.Blocks * Settings.Block;
             if (settings.Cuda)
             {
-                _nvidia = new Nvidia(settings.Root, length, settings.Manifest);
+                _nvidia = new Nvidia(settings.Root, length, settings.Manifest, false, settings.Slots);
             }
             else
             {
-                _amd = new Amd(settings.Root, length, settings.Manifest);
+                _amd = new Amd(settings.Root, length, settings.Manifest, false, settings.Slots);
             }
 
             return HandshakeReject.None;
@@ -94,31 +107,168 @@ internal sealed partial class DenseExecutor(Settings settings) : IStepExecutor
             return StepOutcome.Recoverable((int)e.Reason);
         }
 
-        if (step.Sequences.Length != 1)
+        if (step.Sequences.Length == 0)
         {
             return StepOutcome.Recoverable((int)PlanRejection.Malformed);
         }
 
-        var s = step.Sequences[0];
-        if (s.PositionOffset == 0)
+        Span<int> slots = stackalloc int[step.Sequences.Length];
+        Span<int> ids = stackalloc int[slots.Length];
+        bool fast = Gemma4Unified.IsGemma(settings.Bundle.Profile.Family);
+        bool decode = slots.Length > 1;
+        for (int i = 0; i < slots.Length; i++)
         {
-            _amd?.Reset();
-            _nvidia?.Reset();
-            _handle = s.Handle;
+            var s = step.Sequences[i];
+            int index = settings.Slots == 1 ? 0 : s.RecurrentSlot;
+            if ((uint)index >= _slots.Length || slots[..i].Contains(index))
+            {
+                return StepOutcome.Recoverable((int)PlanRejection.OutOfRange);
+            }
+
+            slots[i] = index;
+            Select(index);
+            var slot = _slots[index];
+            if (s.PositionOffset == 0)
+            {
+                _amd?.Reset();
+                _nvidia?.Reset();
+                slot.Handle = s.Handle;
+                slot.DeviceGreedy = false;
+                slot.Deferred = 0;
+                slot.Current = null;
+                try
+                {
+                    slot.Items = MediaInput.Load(_mediaRoot, slot.Handle);
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException)
+                {
+                    return StepOutcome.Recoverable((int)PlanRejection.Malformed);
+                }
+            }
+
+            if (slot.Handle != s.Handle || s.PositionOffset != (_amd?.Position ?? _nvidia!.Position) + slot.Deferred
+                || s.KvLength > settings.Blocks * Settings.Block)
+            {
+                return StepOutcome.Recoverable((int)PlanRejection.OutOfRange);
+            }
+
+            var sampling = s.Sampling;
+            var tokens = step.TokenIds.AsSpan(s.TokenStart, s.TokenCount);
+            bool greedy = s.Sample && ((sampling.Flags & SamplingOptions.Greedy) != 0 || sampling.Temperature == 0f)
+                && sampling.Logprobs == 0 && sampling.RepetitionPenalty is 0f or 1f
+                && sampling.PresencePenalty == 0 && sampling.FrequencyPenalty == 0;
+            if (slot.DeviceGreedy && !greedy)
+            {
+                return StepOutcome.Recoverable((int)PlanRejection.Unsupported);
+            }
+
+            fast &= greedy && slot.Items.Count == 0 && slot.Current == null &&
+                !tokens.ContainsAny(GemmaMedia.ImageToken, GemmaMedia.VideoToken, GemmaMedia.AudioToken);
+            decode &= tokens.Length == 1;
+            ids[i] = tokens[0];
         }
 
-        if (_handle != s.Handle || s.PositionOffset != (_amd?.Position ?? _nvidia!.Position)
-            || s.KvLength > settings.Blocks * Settings.Block)
+        if (fast)
         {
-            return StepOutcome.Recoverable((int)PlanRejection.OutOfRange);
+            Span<int> picks = stackalloc int[slots.Length];
+            if (decode)
+            {
+                _amd?.DecodeGreedy(slots, ids, picks);
+                _nvidia?.DecodeGreedy(slots, ids, picks);
+            }
+            else
+            {
+                for (int i = 0; i < slots.Length; i++)
+                {
+                    Select(slots[i]);
+                    var s = step.Sequences[i];
+                    var input = step.TokenIds.AsSpan(s.TokenStart, s.TokenCount);
+                    picks[i] = _amd?.ForwardGreedy(input) ?? _nvidia!.ForwardGreedy(input);
+                }
+            }
+
+            foreach (int index in slots)
+            {
+                _slots[index].DeviceGreedy = true;
+            }
+
+            return StepOutcome.Ok(StepResultWriter.Write(result, step, picks, default));
         }
 
-        var tokens = step.TokenIds.AsSpan(s.TokenStart, s.TokenCount);
-        Span<float> logits = s.Sample ? _logits : [];
-        _amd?.Forward(tokens, logits);
-        _nvidia?.Forward(tokens, logits);
+        int used = 0;
+        for (int i = 0; i < slots.Length; i++)
+        {
+            Select(slots[i]);
+            var s = step.Sequences[i];
+            var input = step.TokenIds.AsSpan(s.TokenStart, s.TokenCount);
+            Span<float> output = s.Sample ? _logits.AsSpan(used, settings.Bundle.Profile.Vocabulary) : [];
+            if (!Append(_slots[slots[i]], input, output))
+            {
+                return StepOutcome.Recoverable((int)PlanRejection.Malformed);
+            }
+
+            used += output.Length;
+        }
+
+        var logits = _logits.AsSpan(0, used);
         var draw = _sampler.Sample(step, logits);
         return StepOutcome.Ok(StepResultWriter.Write(result, step, draw.Tokens, draw.Logprobs, default));
+    }
+
+    private void Select(int slot)
+    {
+        _amd?.SelectSequence(slot);
+        _nvidia?.SelectSequence(slot);
+    }
+
+    // A planning boundary may cut through an image. Delay its projection
+    // until the last placeholder arrives so every local query sees the
+    // whole image. Never sample while a payload is still pending.
+    private bool Append(Slot slot, ReadOnlySpan<int> tokens, Span<float> logits)
+    {
+        while (!tokens.IsEmpty)
+        {
+            int length = string.IsNullOrEmpty(_mediaRoot) ? -1 :
+                tokens.IndexOfAny(GemmaMedia.ImageToken, GemmaMedia.VideoToken, GemmaMedia.AudioToken);
+            if (slot.Current == null && length != 0)
+            {
+                int count = length < 0 ? tokens.Length : length;
+                Span<float> output = count == tokens.Length ? logits : [];
+                _amd?.Forward(tokens[..count], output);
+                _nvidia?.Forward(tokens[..count], output);
+                tokens = tokens[count..];
+                continue;
+            }
+
+            if (slot.Current == null)
+            {
+                if (!slot.Items.TryDequeue(out var item) || item.Kind != tokens[0])
+                {
+                    return false;
+                }
+
+                slot.Current = item.Prepare();
+            }
+
+            int n = Math.Min(tokens.Length, slot.Current.Count - slot.Deferred);
+            if (tokens[..n].ContainsAnyExcept(slot.Current.Token))
+            {
+                return false;
+            }
+
+            slot.Deferred += n;
+            tokens = tokens[n..];
+            if (slot.Deferred == slot.Current.Count)
+            {
+                Span<float> output = tokens.IsEmpty ? logits : [];
+                _amd?.ForwardMedia(slot.Current, output);
+                _nvidia?.ForwardMedia(slot.Current, output);
+                slot.Current = null;
+                slot.Deferred = 0;
+            }
+        }
+
+        return logits.IsEmpty || (slot.Items.Count == 0 && slot.Current == null);
     }
 
     public void Dispose()

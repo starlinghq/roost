@@ -4,9 +4,9 @@
     "net10.0": {
       "Starlings.Weights": {
         "type": "Direct",
-        "requested": "[0.7.0-preview.2, 0.7.0-preview.2]",
-        "resolved": "0.7.0-preview.2",
-        "contentHash": "mVUn7Mz4UdcBBODobjlj2twTjz6BTvNrOxzybCDGVd8R69zS4fRgCVaindNPERUVrgxJACuutqHNRuv/jG4oTQ=="
+        "requested": "[0.7.0-preview.3, 0.7.0-preview.3]",
+        "resolved": "0.7.0-preview.3",
+        "contentHash": "t9GQsRz0N/h717kQ3eMBau2GN3z/9Mjis84fPFFoYWMdQ2PBgf1R0CS6EfnNAMjNzN3/HQ8Tn+TtThpGSm6niA=="
       },
       "Microsoft.Extensions.AI.Abstractions": {
         "type": "Transitive",

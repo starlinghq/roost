@@ -11,8 +11,9 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../../src/Starlings.Roost.Worker/Starlings.Roost.Worker.csproj" />
-    <PackageReference Include="Starlings.Runtime.Cuda" Version="[0.7.0-preview.2]" />
-    <PackageReference Include="Starlings.Runtime.Rocm" Version="[0.7.0-preview.2]" />
+    <PackageReference Include="Starlings.Runtime.Cuda" Version="[0.7.0-preview.3]" />
+    <PackageReference Include="Starlings.Runtime.Rocm" Version="[0.7.0-preview.3]" />
     <Compile Include="../Settings.cs" Link="Settings.cs" />
+    <Compile Include="../MediaInput.cs" Link="MediaInput.cs" />
   </ItemGroup>
 </Project>
