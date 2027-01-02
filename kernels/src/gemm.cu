@@ -204,24 +204,21 @@ RoostStatus PlanMm(RoostContext* ctx, const Mm& mm, uint64_t bucket_m, uint64_t 
   rec->has_bias = mm.has_bias;
   rec->workspace_bytes = result.workspaceSize;
   rec->algo = result.algo;
-  int32_t v = 0;
-  size_t written = 0;
-  if (cublasLtMatmulAlgoConfigGetAttribute(&result.algo, CUBLASLT_ALGO_CONFIG_ID, &v, sizeof(v), &written) ==
-      CUBLAS_STATUS_SUCCESS) {
-    rec->algo_id = v;
-  }
-  if (cublasLtMatmulAlgoConfigGetAttribute(&result.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &v, sizeof(v), &written) ==
-      CUBLAS_STATUS_SUCCESS) {
-    rec->tile_id = v;
-  }
-  if (cublasLtMatmulAlgoConfigGetAttribute(&result.algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &v, sizeof(v), &written) ==
-      CUBLAS_STATUS_SUCCESS) {
-    rec->stages_id = v;
-  }
-  if (cublasLtMatmulAlgoConfigGetAttribute(&result.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &v, sizeof(v), &written) ==
-      CUBLAS_STATUS_SUCCESS) {
-    rec->split_k = v;
-  }
+  // Zero is a valid tile or stage ID. An unreadable field must never select a decode kernel.
+  auto config = [&](cublasLtMatmulAlgoConfigAttributes_t key) -> int32_t {
+    int32_t value = 0;
+    size_t written = 0;
+    if (cublasLtMatmulAlgoConfigGetAttribute(&result.algo, key, &value, sizeof(value), &written) !=
+            CUBLAS_STATUS_SUCCESS ||
+        written != sizeof(value)) {
+      return -1;
+    }
+    return value;
+  };
+  rec->algo_id = config(CUBLASLT_ALGO_CONFIG_ID);
+  rec->tile_id = config(CUBLASLT_ALGO_CONFIG_TILE_ID);
+  rec->stages_id = config(CUBLASLT_ALGO_CONFIG_STAGES_ID);
+  rec->split_k = config(CUBLASLT_ALGO_CONFIG_SPLITK_NUM);
   return ROOST_STATUS_OK;
 }
 

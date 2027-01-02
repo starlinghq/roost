@@ -176,28 +176,47 @@ internal static unsafe class GemmCases
                     a.Set(i, 1);
                 }
 
-                for (int row = 0; row < Math.Min(n, 256); ++row)
+                a.Up();
+                CheckReplay(strideCase: false);
+                if (bucket == 1 && alpha == 1 && k >= 1024 && n <= 2048)
                 {
-                    int start = row * k;
-                    for (int i = 0; i < k; ++i)
-                    {
-                        b.Set(start + i, 0);
-                    }
-
-                    b.Set(start, 1 << 30);
-                    b.Set(start + 1 + (row * 17 % (k - 2)), -(1 << 30));
-                    b.Set(start + k - 1, 1);
+                    CheckReplay(strideCase: true);
                 }
 
-                a.Up();
-                b.Up();
-                c.Lib.RunWith("gemm-cublaslt", ref p, reference, c.Stream);
-                using var changed = Ctx.Fetch(d);
-                d.FillDevice(0xFF);
-                Cuda.Launch(exec, c.Stream);
-                Cuda.Sync(c.Stream);
-                using var replayed = Ctx.Fetch(d);
-                c.Check($"{label} replay matches changed input", Compare.BytesEqual(replayed, changed));
+                void CheckReplay(bool strideCase)
+                {
+                    for (int row = 0; row < Math.Min(n, 256); ++row)
+                    {
+                        int start = row * k;
+                        for (int i = 0; i < k; ++i)
+                        {
+                            b.Set(start + i, 0);
+                        }
+
+                        b.Set(start, 1 << 30);
+                        if (strideCase)
+                        {
+                            // A 32-lane stride cancels the large terms before adding 1. A
+                            // 16-lane stride or a contiguous group of 32 loses the 1 first.
+                            b.Set(start + 16, 1);
+                            b.Set(start + 32, -(1 << 30));
+                        }
+                        else
+                        {
+                            b.Set(start + 1 + (row * 17 % (k - 2)), -(1 << 30));
+                            b.Set(start + k - 1, 1);
+                        }
+                    }
+
+                    b.Up();
+                    c.Lib.RunWith("gemm-cublaslt", ref p, reference, c.Stream);
+                    using var changed = Ctx.Fetch(d);
+                    d.FillDevice(0xFF);
+                    Cuda.Launch(exec, c.Stream);
+                    Cuda.Sync(c.Stream);
+                    using var replayed = Ctx.Fetch(d);
+                    c.Check($"{label} replay matches changed input strideCase={strideCase}", Compare.BytesEqual(replayed, changed));
+                }
             }
             finally
             {

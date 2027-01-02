@@ -111,9 +111,20 @@ bool Launch(const Mm& mm, const PlanRecord& rec, cudaStream_t stream) {
       mm.ldb != mm.k || mm.alpha != 1.0f || rec.split_k != 1) {
     return false;
   }
+  // These option numbers are specific to the manifest's cuBLASLt 13.8.0. Algorithm 13
+  // with the same tile, stages and split count can still change its FP32 reduction order.
+  // For example, option 74 gives each lane contiguous values and 75 uses a 32-lane stride.
+  uint32_t option = 0;
+  size_t written = 0;
+  if (cublasLtGetVersion() != 130800 ||
+      cublasLtMatmulAlgoConfigGetAttribute(&rec.algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &option,
+                                            sizeof(option), &written) != CUBLAS_STATUS_SUCCESS ||
+      written != sizeof(option)) {
+    return false;
+  }
   auto* output = static_cast<Bf16*>(mm.d);
-  if (rec.algo_id == 21 && rec.tile_id == 5 && rec.stages_id == 19 && mm.k == 1024 &&
-      (mm.n == 7168 || mm.n == 6144)) {
+  if (rec.algo_id == 21 && rec.tile_id == 5 && rec.stages_id == 19 && option == 0 &&
+      mm.k == 1024 && (mm.n == 7168 || mm.n == 6144)) {
     WideProjection<<<mm.n / 16, 32, 0, stream>>>(static_cast<const uint32_t*>(mm.b),
                                                  static_cast<const uint32_t*>(mm.a), output);
     return true;
@@ -123,15 +134,15 @@ bool Launch(const Mm& mm, const PlanRecord& rec, cudaStream_t stream) {
   }
   auto* weight = static_cast<const Bf16*>(mm.b);
   auto* input = static_cast<const Bf16*>(mm.a);
-  if (mm.n == 16 && mm.k == 1024) {
+  if (mm.n == 16 && mm.k == 1024 && option == 74) {
     Gate<<<16, 32, 0, stream>>>(weight, input, output);
-  } else if (mm.n == 512 && mm.k == 1024) {
+  } else if (mm.n == 512 && mm.k == 1024 && option == 75) {
     Projection<1024, 32><<<128, 128, 0, stream>>>(weight, input, output);
-  } else if (mm.n == 2048 && mm.k == 1024) {
+  } else if (mm.n == 2048 && mm.k == 1024 && option == 81) {
     Projection<1024, 16><<<256, 128, 0, stream>>>(weight, input, output);
-  } else if (mm.n == 1024 && mm.k == 2048) {
+  } else if (mm.n == 1024 && mm.k == 2048 && option == 75) {
     Projection<2048, 32><<<256, 128, 0, stream>>>(weight, input, output);
-  } else if (mm.n == 1024 && mm.k == 3584) {
+  } else if (mm.n == 1024 && mm.k == 3584 && option == 75) {
     Projection<3584, 32><<<256, 128, 0, stream>>>(weight, input, output);
   } else {
     return false;
