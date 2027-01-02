@@ -38,7 +38,7 @@ internal sealed unsafe partial class HipSession
     {
         string weight = name + ".weight";
         var entry = file[weight];
-        if (entry.Storage != 16 || entry.Codec != 0x1308 || entry.Shape.Length is not (2 or 3))
+        if (entry.Storage != 16 || entry.Codec != Quantization.Ht4.Codec || entry.Shape.Length is not (2 or 3))
         {
             throw new InvalidDataException($"Expected an RDNA pk16 HT4 matrix for {name}.");
         }
@@ -57,45 +57,11 @@ internal sealed unsafe partial class HipSession
 
         bool interleave = !gateUp;
         byte[] source = file.Read(weight);
-        var packed = interleave ? InterleaveBands(source, n, k, experts) : source;
+        var packed = interleave ? Quantization.Ht4.InterleaveBands(source, n, k, experts) : source;
         var gpu = PutBytes(packed);
         Enqueue(_pairWeights, (uint)packed.Length / 1024, 1, gpu.Address);
         return new Ht4Matrix(gpu, PutBytes(file.Read(left)), PutBytes(file.Read(right)),
             k, n, experts, gateUp, interleave);
-    }
-
-    private static byte[] InterleaveBands(byte[] source, int n, int k, int experts)
-    {
-        if (n % 128 != 0 || k % 16 != 0)
-        {
-            throw new InvalidDataException("Invalid dense HT4 tiling.");
-        }
-
-        // Preserve the expert stride. Reorder whole tiles inside each
-        // matrix without changing any circular trellis boundaries.
-        const int Bytes = 128 * 16 / 2;
-        int bands = n / 128, tiles = k / 16;
-        if (bands <= 0 || tiles <= 0 || experts <= 0 || checked((long)bands * tiles * Bytes * experts) != source.Length)
-        {
-            throw new InvalidDataException("Invalid matrix tile geometry.");
-        }
-
-        byte[] packed = GC.AllocateUninitializedArray<byte>(source.Length);
-        int stride = bands * tiles * Bytes;
-        for (int start = 0; start < source.Length; start += stride)
-        {
-            for (int band = 0; band < bands; ++band)
-            {
-                for (int t = 0; t < tiles; ++t)
-                {
-                    int src = start + (((band * tiles) + t) * Bytes);
-                    int dst = start + (((t * bands) + band) * Bytes);
-                    source.AsSpan(src, Bytes).CopyTo(packed.AsSpan(dst, Bytes));
-                }
-            }
-        }
-
-        return packed;
     }
 
     // One dense vector or one group of active experts. A gate/up stack shares the input vector.

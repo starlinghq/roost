@@ -13,7 +13,9 @@ Roost is a C# inference engine for running language models behind an OpenAI-comp
 
 ## AMD Strix Halo
 
-The [Strix Halo sample](samples/StrixHalo/README.md) runs **Qwen4-35B-A3B** on a Radeon 8060S (`gfx1151`). It serves one text sequence at a time with **16,384 tokens shared between the prompt, reasoning and answer**. The Linux worker compiles [HIP kernels](kernels/rocm) at startup using HIPRTC. It keeps packed HT4 weights on the APU.
+The [Strix Halo sample](samples/StrixHalo/README.md) runs **Qwen4-35B-A3B** on a Radeon 8060S (`gfx1151`). It serves one text sequence at a time with **16,384 tokens shared between the prompt, reasoning and answer**. The Linux worker loads the checkpoint with `Starlings.Weights`, prepares HT4 tiles with `Starlings.Quantization` and compiles the kernels from [Starlings.Runtime.Rocm](https://www.nuget.org/packages/Starlings.Runtime.Rocm/0.7.0-preview.1) using HIPRTC at startup. Packed weights stay on the APU.
+
+For text generation directly in a .NET process, use the [Starling GPU packages](https://github.com/starlinghq/starling/blob/ai-v0.7.0-preview.1/docs/releases/ai-0.7.0-preview.1.md). Roost adds the worker process, HTTP streaming, sampling, per-request adapter stacks, schema constraints and optional cached feedback.
 
 ### Start the server
 

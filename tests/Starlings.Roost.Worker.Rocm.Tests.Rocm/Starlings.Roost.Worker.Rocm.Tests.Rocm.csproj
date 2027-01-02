@@ -4,6 +4,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <Using Include="Starlings.Weights" />
     <ProjectReference Include="../../src/Starlings.Roost.Worker.Rocm/Starlings.Roost.Worker.Rocm.csproj" />
   </ItemGroup>
 </Project>

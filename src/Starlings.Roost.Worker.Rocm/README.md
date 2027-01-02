@@ -1,6 +1,6 @@
 # Roost on gfx1151
 
-This experimental Linux worker library implements the C3 LoRA A and B projections on a single Strix Halo device. It uses HIPRTC to compile the embedded [HIP code](../../kernels/rocm/strix.hip) for gfx1151 during session creation. The ROCm runtime and HIPRTC must provide their version 7 shared libraries. No other GPU is qualified.
+This experimental Linux worker library implements the C3 LoRA A and B projections on a single Strix Halo device. During session creation, [Starlings.Runtime.Rocm](https://www.nuget.org/packages/Starlings.Runtime.Rocm/0.7.0-preview.1) compiles its embedded HIP kernels for gfx1151. Roost loads the resulting module in the worker's own session. The worker calls the kernels through the pinned launch ABI, so there is no second model instance or per-token interprocess hop to Starling. The ROCm runtime and HIPRTC must provide their version 7 shared libraries. No other GPU is qualified.
 
 The calling worker owns a single thread and stream. It uploads a contiguous stack of A matrices shaped `[adapters, rank, K]` and B matrices shaped `[adapters, N, rank]`. Every row selects an adapter index or -1. The host checks indices and buffer capacities before dispatch. A raw upload invalidates a selection. The GPU computes the scaled A projection and accumulates the B projection into existing output. Unadapted rows get zero scratch and no output write. All adapters in a stack use one rank and data type. The shrink call supplies a common scale. Distinct factors can be folded into individual A matrices before upload.
 
