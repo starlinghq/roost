@@ -2,10 +2,11 @@
 // flash-linear-attention behind the C ABI, reading q, k and v through row-strided views and the recurrent state from
 // pool slots. CpuOps.GatedDeltaRule is the exact definition (docs/m0/roost-s3-triton-aot-gdn.md for the kernels).
 //
-// Two variants. "gated-delta-rule-chunk-aot" is FLA's chunked prefill (cumsum, kkt+solve, w/u, chunk state, chunk
+// Two AOT variants. "gated-delta-rule-chunk-aot" is FLA's chunked prefill (cumsum, kkt+solve, w/u, chunk state, chunk
 // output); it needs plan() for the chunk tables. "gated-delta-rule-recurrent-aot" is FLA's fused recurrent kernel
 // (decode and short continuations); it needs no plan and can be captured in a CUDA graph.
 //
+// A third CUDA variant in gdn_recurrent.cuh keeps state columns in registers during prefill.
 // The stock cubins read q, k and v densely and the state from a dense [sequence, head, k, v] tensor. Around them this
 // file gathers the strided views into workspace (l2-normalising q and k for the chunk path, as FLA's l2norm kernel
 // does), gathers each sequence's state from its pool slot and scatters the final state back, all on the caller's stream.
@@ -669,3 +670,5 @@ extern "C" RoostStatus roost_gdn_recurrent_run(RoostContext* ctx, const void* pa
   ROOST_CHECK(StateMove(true, ht, p, cu, p.state.address, stream_));
   return ROOST_STATUS_OK;
 }
+
+#include "gdn_recurrent.cuh"

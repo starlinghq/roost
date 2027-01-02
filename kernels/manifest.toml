@@ -688,10 +688,9 @@ bytes = 4425616
 # END binaries cache-copy-roost
 
 # R-034: the hybrid ops of Qwen3.5-0.8B (decision 15). CausalConv1d and the recurrent state ops are plain CUDA C++ (S3 did
-# not cover them); GatedDeltaRule is the S3 Triton AOT path, in two variants: chunked prefill (needs plan()) and the fused
-# recurrent kernel (decode and short continuations; graph capturable). The digests are of the same per-SM library as the
-# Residual stub's and every other variant's, recorded from the development host's AOT build (see the digests note above).
-# One library per SM holds every variant, so every variant's block lists the same file (kernels/tools/record_digests.py).
+# not cover them); GatedDeltaRule has a native recurrent CUDA kernel and the S3 Triton AOT variants for chunked prefill and
+# recurrent execution. The existing digests are from the development host's AOT build (see the digests note above).
+# One library per SM holds every variant. kernels/tools/record_digests.py populates the blocks for a new build.
 [[ops]]
 op = "CausalConv1d"
 
@@ -1067,6 +1066,22 @@ arch = 120
 sha256 = "f287dd25bb38d1175cc96acfc345e36cb1b63dd7e2c8ca80cff7932a61c6d7e3"
 bytes = 4425616
 # END binaries gated-delta-rule-recurrent-aot
+
+[[ops.variants]]
+id = "gated-delta-rule-recurrent-cuda"
+source = "roost"
+flags = ["graph_capturable", "deterministic", "batch_invariant"]
+
+[ops.variants.constraints]
+sm_min = 80
+act_dtypes = ["bf16"]
+head_dims = [128]
+group_sizes = [1]
+layouts = ["row_major"]
+min_alignment = 16
+
+# BEGIN binaries gated-delta-rule-recurrent-cuda
+# END binaries gated-delta-rule-recurrent-cuda
 
 # Build-time Python closure for the Triton AOT kernels of the hybrid ops (decision 23, S3). Python is never a runtime
 # dependency. The AOT build is kernels/aot/build_gdn.py (R-034), run by CMake with -DROOST_TRITON_PYTHON. The pins below are
