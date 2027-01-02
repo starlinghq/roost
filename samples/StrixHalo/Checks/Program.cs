@@ -52,6 +52,27 @@ Require(JsonNode.Parse(events[1][6..])!["choices"]![0]!["finish_reason"]!.GetVal
 Require(JsonNode.Parse(events[2][6..])!["usage"]!["completion_tokens"]!.GetValue<int>() == 47);
 Console.WriteLine("PASS structured chat checks");
 await SchemaChecks.RunAsync();
+if (OperatingSystem.IsLinux())
+{
+    using var masks = new MaskDirectory();
+    async Task BindAsync(ulong id, string? schema)
+    {
+        using var request = masks.Begin(schema);
+        await Task.Yield();
+        masks.Register(id);
+        string path = Starlings.Roost.Strix.Qwen4Assets.GrammarFile(masks.Root, id);
+        Require(request.Mode is null && File.ReadAllText(path) == "\0" + schema);
+        using var file = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+        RandomAccess.Write(file, [schema is null ? (byte)2 : (byte)1], 0);
+        await Task.Yield();
+        Require(request.Mode == (schema is null ? "json" : "schema"));
+    }
+
+    await Task.WhenAll(BindAsync(123, Schema), BindAsync(124, null));
+    masks.Register(125);
+    Require(!Directory.EnumerateFiles(masks.Root).Any());
+    Console.WriteLine("PASS concurrent Strix grammar registrations and cleanup");
+}
 
 static void Require(bool condition)
 {

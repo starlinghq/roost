@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using Starlings.Roost.Abi;
+using Starlings.Roost.Native;
 using Starlings.Roost.Plans;
 using Starlings.Roost.Strix;
 using Starlings.Roost.Transport;
@@ -16,6 +17,7 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
     private readonly float[] _logits = new float[Qwen4.Vocab];
     private readonly HostSampler _sampler = new(Qwen4.Vocab, 1);
     private Qwen4? _model;
+    private Qwen4Grammar? _grammar;
     private ulong _handle;
     private int _slot = -1;
     private readonly int[] _verified = new int[Qwen4.VerifyRows];
@@ -63,11 +65,29 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
             return HandshakeReject.WeightsDigest;
         }
 
+        if (Environment.GetEnvironmentVariable(Qwen4Assets.GrammarDirectory) is { Length: > 0 } registrations)
+        {
+            _grammar = new Qwen4Grammar(registrations, directory);
+        }
+
         _model = new Qwen4(weights, table, catalog, draft);
         return HandshakeReject.None;
     }
 
     public StepOutcome Execute(ReadOnlySpan<byte> plan, Span<byte> result)
+    {
+        try
+        {
+            return ExecuteCore(plan, result);
+        }
+        catch (GrammarException)
+        {
+            // Never send a partial answer or a native diagnostic containing schema text.
+            return StepOutcome.Recoverable((int)PlanRejection.Malformed);
+        }
+    }
+
+    private StepOutcome ExecuteCore(ReadOnlySpan<byte> plan, Span<byte> result)
     {
         var model = _model ?? throw new InvalidOperationException("No resident model.");
         ParsedPlan step;
@@ -91,6 +111,15 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
             _next = _count = 0;
             _expected = -1;
             _sampleWindow = false;
+            try
+            {
+                _grammar?.Reset(sequence.Handle);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+            {
+                return StepOutcome.Recoverable((int)PlanRejection.Malformed);
+            }
+
             _canDraft = Qwen4Assets.DraftEnabled;
             model.Reset(sequence.LoraSlot, _canDraft);
             _slot = sequence.LoraSlot;
@@ -110,6 +139,7 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
         if (sequence.Sample)
         {
             var sampling = sequence.Sampling;
+            var grammar = _grammar?.Registered == true ? _grammar : null;
             bool greedy = ((sampling.Flags & SamplingOptions.Greedy) != 0 || sampling.Temperature == 0f)
                 && sampling.Logprobs == 0 && sampling.RepetitionPenalty is 0f or 1f
                 && sampling.PresencePenalty == 0 && sampling.FrequencyPenalty == 0;
@@ -137,7 +167,7 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
                     }
                     else
                     {
-                        _count = model.GreedyStep(_expected, _verified.AsSpan(0, width), out _);
+                        _count = model.GreedyStep(_expected, _verified.AsSpan(0, width), out _, grammar);
                         // A future verification needs two slots to use a
                         // proposal. Never schedule past an accepted stop.
                         if (Qwen4.Capacity - model.Position >= 2
@@ -155,7 +185,7 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
                 {
                     // Advance the sampler only on real requests. The current plan
                     // supplies the seed, offset, penalties, stops and logprobs.
-                    var draw = _sampler.Sample(step, _windowLogits.AsSpan(_next * Qwen4.Vocab, Qwen4.Vocab));
+                    var draw = Draw(step, input[^1], _windowLogits.AsSpan(_next * Qwen4.Vocab, Qwen4.Vocab));
                     _expected = draw.Tokens[0];
                     ++_next;
                     if (_next == _count || _verified[_next] != _expected)
@@ -179,7 +209,7 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
 
             if (greedy)
             {
-                int token = model.Greedy(input);
+                int token = model.Greedy(input, grammar);
                 _expected = _canDraft ? token : -1;
                 return StepOutcome.Ok(StepResultWriter.Write(result, step, [token], default));
             }
@@ -197,7 +227,7 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
 
         model.Forward(input, sequence.Sample ? _logits : Span<float>.Empty);
 
-        var output = _sampler.Sample(step, sequence.Sample ? _logits : ReadOnlySpan<float>.Empty);
+        var output = sequence.Sample ? Draw(step, input[^1], _logits) : _sampler.Sample(step, []);
         if (_canDraft && sequence.Sample)
         {
             _sampleWindow = true;
@@ -207,5 +237,21 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
         return StepOutcome.Ok(StepResultWriter.Write(result, step, output.Tokens, output.Logprobs, default));
     }
 
-    public void Dispose() => _model?.Dispose();
+    private SampledStep Draw(ParsedPlan step, int input, ReadOnlySpan<float> logits)
+    {
+        if (_grammar?.Registered != true)
+        {
+            return _sampler.Sample(step, logits);
+        }
+
+        var draw = _sampler.SampleMasked(step, logits, _grammar.Allowed(input));
+        _grammar.Accept(draw.Tokens[0]);
+        return draw;
+    }
+
+    public void Dispose()
+    {
+        _grammar?.Dispose();
+        _model?.Dispose();
+    }
 }

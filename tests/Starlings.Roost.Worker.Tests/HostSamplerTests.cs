@@ -22,6 +22,23 @@ public sealed class HostSamplerTests
     private static float[] Rows(params float[][] rows) => [.. rows.SelectMany(static r => r)];
 
     [Fact]
+    public void MasksApplyToSelectedRowsBeforeGreedyAndTopKAndDoNotSurviveTheStep()
+    {
+        var sampler = new HostSampler(Vocab, 2);
+        var plan = Parse(
+            new TestSequence(1, [1], 0, [0], 0) { Sampling = Greedy with { Logprobs = 1 } },
+            new TestSequence(2, [2], 0, [1], 1) { Sampling = new PlanSampling { Temperature = 1f, TopP = 1f, TopK = 1 } });
+        float[] row = [0, 7, 5, 6, 8, 3, 1, 0];
+        var logits = Rows(row, row);
+        Assert.Throws<ArgumentException>(() => sampler.SampleMasked(plan, logits, [1]));
+        var draw = sampler.SampleMasked(plan, logits, [0b1110, 0b1100]);
+        Assert.Equal([1, 3], draw.Tokens);
+        Assert.Equal(4, draw.Logprobs[0]![1].Token);
+        Assert.Equal([-1, -1], sampler.SampleMasked(plan, logits, [0, 0]).Tokens);
+        Assert.Equal([4, 4], sampler.Sample(plan, logits).Tokens);
+    }
+
+    [Fact]
     public void TheReaderAcceptsTheSamplingTableOnlyWhenTheWorkerSamples()
     {
         var hot = new PlanSampling { Temperature = 0.8f, TopP = 0.9f, TopK = 5, MinP = 0.05f, RepetitionPenalty = 1.2f, PresencePenalty = 0.5f, FrequencyPenalty = -0.5f, Logprobs = 20, Seed = 3 };

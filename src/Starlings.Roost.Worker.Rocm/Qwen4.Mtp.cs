@@ -423,7 +423,29 @@ internal sealed partial class Qwen4
         return previous;
     }
 
-    internal int GreedyStep(int first, Span<int> result, out int proposed)
+    private int Constrain(Qwen4Grammar grammar, int input, int winner, int row)
+    {
+        var mask = grammar.Allowed(input);
+        if (!mask.IsEmpty && (mask[winner >> 5] & (1u << (winner & 31))) == 0)
+        {
+            if (_tokenMask.Address == 0)
+            {
+                _tokenMask = _gpu.Allocate(Vocab / 32, DType.I32);
+            }
+
+            _gpu.Upload(_tokenMask, mask);
+            Run("masked_top_one", 256, _logits, _tokenMask, _best, _ids, x: Vocab, y: row, recurrent: true);
+            Run("top_one", 1, _best, _ids, default, _winner, x: 256, recurrent: true);
+            Span<int> selected = stackalloc int[1];
+            _gpu.Download<int>(_winner, selected);
+            winner = selected[0];
+        }
+
+        grammar.Accept(winner);
+        return winner;
+    }
+
+    internal int GreedyStep(int first, Span<int> result, out int proposed, Qwen4Grammar? grammar = null)
     {
         ArgumentOutOfRangeException.ThrowIfGreaterThan(result.Length, VerifyRows);
         Span<int> inputs = stackalloc int[result.Length];
@@ -431,11 +453,17 @@ internal sealed partial class Qwen4
         proposed = width - 1;
         inputs = inputs[..width];
         ForwardCore(inputs, [], result[..width]);
-        int count = 1;
-        while (count < inputs.Length && inputs[count] == result[count - 1])
+        int count = 0;
+        do
         {
+            if (grammar is not null)
+            {
+                result[count] = Constrain(grammar, inputs[count], result[count], count);
+            }
+
             ++count;
         }
+        while (count < inputs.Length && inputs[count] == result[count - 1] && result[count - 1] is not (248046 or 248044));
 
         Accept(inputs, count, previous);
         return count;

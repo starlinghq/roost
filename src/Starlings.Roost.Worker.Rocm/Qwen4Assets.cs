@@ -13,6 +13,10 @@ internal static class Qwen4Assets
     internal const string DraftHash = "db6da154237b1f6e4b33234ac9cbc62bc2052389c6d99ce3b0fdbefbc42b5d2c";
     internal static bool DraftEnabled => Environment.GetEnvironmentVariable("ROOST_STRIX_MTP") == "1";
     internal const string Tokenizer = "tokenizer/tokenizer.json";
+    internal const string GrammarDirectory = "ROOST_STRIX_GRAMMAR_DIRECTORY";
+    internal const byte SchemaMask = 1, JsonMask = 2, PartialMask = 3;
+    internal static string GrammarFile(string directory, ulong handle) =>
+        Path.Combine(directory, handle.ToString("x16", System.Globalization.CultureInfo.InvariantCulture));
     internal const string ModelHash = "b1316f17e622439b1f1e004296c69e53b026055f1816e80210478f66ac39f49e";
     internal const string TableHash = "d9e6c9e3bd94bdba3be9e8e03bb2f45377a6e31ee74760b0e98b54bcdc2d6fd4";
     internal const string TokenizerHash = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e";

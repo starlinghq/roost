@@ -46,6 +46,13 @@ public sealed record RoostWorkerOptions
     /// </summary>
     public WorkerCommand? Command { get; init; }
 
+    /// <summary>
+    /// Optional synchronous registration for a custom worker. Called once with the allocated sequence handle,
+    /// after prompt validation and before submission. The caller owns any per-request resources and must clean
+    /// them up on completion, failure or cancellation. Concurrent calls may arrive in any order.
+    /// </summary>
+    public Action<ulong>? BeforeSubmit { get; init; }
+
     /// <summary>Makes the step executor for <see cref="TransportKind.InProcess"/>; required for it.</summary>
     public Func<IStepExecutor>? InProcessExecutor { get; init; }
 

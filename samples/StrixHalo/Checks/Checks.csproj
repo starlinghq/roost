@@ -11,6 +11,7 @@
   <ItemGroup>
     <Compile Include="../../../src/Starlings.Roost.Worker.Rocm/Qwen4Assets.cs" Link="Qwen4Assets.cs" />
     <Compile Include="../JsonContract.cs" Link="JsonContract.cs" />
+    <Compile Include="../MaskDirectory.cs" Link="MaskDirectory.cs" />
     <Compile Include="../SchemaRules.cs" Link="SchemaRules.cs" />
     <Compile Include="../StructuredChat.cs" Link="StructuredChat.cs" />
   </ItemGroup>
