@@ -31,9 +31,17 @@ public static class PlanRegionWriter
             Put(region, layout, "QIndptr", b, s.TokenStart);
             Put(region, layout, "CuSeqlens", b, s.TokenStart);
             Put(region, layout, "KvIndptr", b, blockAt);
-            for (int i = 0; i < s.Blocks.Length; i++)
+            if (s.Blocks.Length > 0 && layout.Dtypes.TryGetValue("KvIndices", out var dtype) && dtype == DType.I32 &&
+                layout.Offsets.TryGetValue("KvIndices", out long offset))
             {
-                Put(region, layout, "KvIndices", blockAt + i, s.Blocks[i]);
+                MemoryMarshal.AsBytes(s.Blocks.AsSpan()).CopyTo(region[checked((int)offset + (blockAt * sizeof(int)))..]);
+            }
+            else
+            {
+                for (int i = 0; i < s.Blocks.Length; i++)
+                {
+                    Put(region, layout, "KvIndices", blockAt + i, s.Blocks[i]);
+                }
             }
 
             blockAt += s.Blocks.Length;
