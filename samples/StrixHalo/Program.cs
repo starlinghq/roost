@@ -26,11 +26,15 @@ if (!Qwen4Assets.Matches(tokenizer, Qwen4Assets.TokenizerHash))
 }
 
 int stateFloats = (30 * (Qwen4Assets.DeltaFloats(Qwen4Assets.DraftEnabled) + (Qwen4Assets.ConvRing * 8192))) + (3 * Qwen4Assets.ConvRing * 8192) + (10 * Qwen4Assets.IndexRing * 128);
+var encoder = Tokenizer.FromFile(tokenizer);
+using var masks = Environment.GetEnvironmentVariable("ROOST_STRIX_GRAMMAR") == "1"
+    ? new MaskDirectory { CountTokens = text => encoder.Encode(text, false).Ids.Count() }
+    : null;
 var profile = new RoostModelProfile
 {
     ModelId = Qwen4Assets.Name,
-    Tokenizer = Tokenizer.FromFile(tokenizer),
-    ChatTemplate = new Qwen4TextTemplate(),
+    Tokenizer = encoder,
+    ChatTemplate = new Qwen4TextTemplate(masks),
     ReasoningFormat = RoostReasoningFormat.ThinkTags,
     ToolCallFormat = RoostToolCallFormat.None,
     StopTokenIds = [248046, 248044],
@@ -59,7 +63,6 @@ var profile = new RoostModelProfile
         },
     ],
 };
-using var masks = Environment.GetEnvironmentVariable("ROOST_STRIX_GRAMMAR") == "1" ? new MaskDirectory() : null;
 var options = new RoostChatClientOptions
 {
     Model = profile,

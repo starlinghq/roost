@@ -3,7 +3,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Starlings.Roost.Generation;
 
-internal sealed partial class Qwen4TextTemplate : IRoostChatTemplate
+internal sealed partial class Qwen4TextTemplate(MaskDirectory? masks = null) : IRoostChatTemplate
 {
     public string Render(IReadOnlyList<RoostChatMessage> messages, ImmutableArray<RoostToolDefinition> tools = default,
         bool enableThinking = false)
@@ -32,6 +32,16 @@ internal sealed partial class Qwen4TextTemplate : IRoostChatTemplate
                 {
                     throw new ArgumentException("Reserved Qwen message delimiters inside text.", nameof(messages));
                 }
+            }
+
+            if (masks?.Continuing == true)
+            {
+                if (messages.Count != 1 || m.Role != RoostChatRole.User)
+                {
+                    throw new ArgumentException("Expected a single feedback message.", nameof(messages));
+                }
+
+                return MaskDirectory.Suffix(m.Content, enableThinking);
             }
 
             text.Append("<|im_start|>");
