@@ -70,5 +70,6 @@ var options = new RoostChatClientOptions
 };
 await using var client = await RoostChatClient.StartAsync(options).ConfigureAwait(false);
 await using var app = RoostServer.Create(client, new RoostServerOptions { Port = port });
+app.Use(StructuredChat.HandleAsync);
 await app.RunAsync().ConfigureAwait(false);
 return 0;
