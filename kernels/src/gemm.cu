@@ -195,6 +195,33 @@ const cublasLtMatmulHeuristicResult_t& PrefillTile(const cublasLtMatmulHeuristic
   return options[0];
 }
 
+// Only the SM86 single-row down projection has been verified with this cuBLASLt option.
+// Keep the original plan on any unfamiliar library, layout or configuration.
+void PreferDownProjection(cublasLtHandle_t handle, const Mm& mm, uint64_t bucket, uint32_t op,
+                          const Descriptors& ds, cublasLtMatmulHeuristicResult_t* choice) {
+  if (ROOST_SM != 86 || op != ROOST_OP_GEMM || bucket != 1 || mm.n != 1024 || mm.k != 3584 ||
+      mm.in_dtype != ROOST_DTYPE_BF16 || mm.out_dtype != ROOST_DTYPE_BF16 || !mm.transpose_b ||
+      mm.lda != mm.k || mm.ldb != mm.k || mm.ldd != mm.n || cublasLtGetVersion() != 130800) {
+    return;
+  }
+  auto algo = choice->algo;
+  if (choice->state != CUBLAS_STATUS_SUCCESS || choice->workspaceSize != 0 ||
+      Config(algo, CUBLASLT_ALGO_CONFIG_ID) != 13 || Config(algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION) != 75 ||
+      Config(algo, CUBLASLT_ALGO_CONFIG_TILE_ID) != 0 || Config(algo, CUBLASLT_ALGO_CONFIG_STAGES_ID) != 0 ||
+      Config(algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING) != 0 || Config(algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM) != 1 ||
+      Config(algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME) != CUBLASLT_REDUCTION_SCHEME_NONE) {
+    return;
+  }
+  const int option = 93;
+  cublasLtMatmulHeuristicResult_t checked{};
+  if (cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &option, sizeof(option)) ==
+          CUBLAS_STATUS_SUCCESS &&
+      cublasLtMatmulAlgoCheck(handle, ds.desc, ds.la, ds.lb, ds.lc, ds.ld, &algo, &checked) == CUBLAS_STATUS_SUCCESS &&
+      checked.state == CUBLAS_STATUS_SUCCESS && checked.workspaceSize == 0) {
+    choice->algo = algo;
+  }
+}
+
 // Chooses the algorithm for `mm` at M = bucket_m and fills the plan record.
 RoostStatus PlanMm(RoostContext* ctx, const Mm& mm, uint64_t bucket_m, uint64_t workspace_cap, uint32_t op,
                    PlanRecord* rec) {
@@ -241,6 +268,7 @@ RoostStatus PlanMm(RoostContext* ctx, const Mm& mm, uint64_t bucket_m, uint64_t 
   if (found < 1) {
     return Fail(ROOST_STATUS_UNSUPPORTED, "cuBLASLt returned no algorithm for this shape");
   }
+  PreferDownProjection(static_cast<cublasLtHandle_t>(ctx->cublaslt), mm, bucket_m, op, ds, &options[0]);
   const auto& result = found > 1 ? PrefillTile(options, found, cap, bucket_m, mm.n) : options[0];
   std::memset(rec, 0, sizeof(*rec));
   rec->magic = kPlanMagic;

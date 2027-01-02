@@ -49,6 +49,7 @@ internal static unsafe class GemmCases
         Rejections(c);
         if (c.Sm == 86)
         {
+            DecodeDownProjection(c);
             PrefillPinning(c);
         }
     }
@@ -177,6 +178,56 @@ internal static unsafe class GemmCases
             var over = p;
             over.M = bucket + 1;
             c.Check($"Gemm n={n} k={k}: m above the planned bucket -> INVALID_ARGUMENT", c.Lib.TryRunWith("gemm-cublaslt", ref over, ws, c.Stream) == (int)KernelStatus.InvalidArgument);
+        }
+    }
+
+    // Opposite large terms leave a small integer in each row. Every partial sum is exact in
+    // FP32. Test both ways to request the one-row plan and the fallback for padded weights.
+    private static void DecodeDownProjection(Ctx c)
+    {
+        const string variant = "gemm-cublaslt";
+        const int n = 1024;
+        const int k = 3584;
+        using var a = new Buf(DType.BF16, k);
+        using var d = new Buf(DType.BF16, n);
+        using var expected = new Buf(DType.BF16, n);
+        a.As<ushort>().Fill(Elem.ToBf16(1f));
+        a.Up();
+        foreach (int stride in new[] { k, k + 8 })
+        {
+            using var b = new Buf(DType.BF16, n * stride);
+            for (int i = 0; i < n; i++)
+            {
+                b.Set(i * stride, 1 << 20);
+                b.Set(i * stride + 1 + (i * 37 % (k - 2)), i % 127 + 1);
+                b.Set(i * stride + k - 1, -(1 << 20));
+            }
+
+            b.Up();
+            foreach (uint bucket in new uint[] { 0, 1 })
+            {
+                var p = new GemmParams
+                {
+                    StructSize = (uint)sizeof(GemmParams), A = a.DevSpan, B = b.DevSpan, D = d.DevSpan,
+                    M = 1, N = n, K = k, Ldb = (ulong)stride, TransposeB = 1, Alpha = 1f, ShapeBucket = bucket,
+                };
+                using WorkspaceSet ws = c.Lib.MakeWorkspace(variant, ref p);
+                c.Lib.PlanWith(variant, ref p, ws, c.Stream);
+                foreach (float alpha in new[] { 1f, -0.5f })
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        expected.Set(i, alpha * (i % 127 + 1));
+                    }
+
+                    d.FillDevice(0xFF);
+                    p.Alpha = alpha;
+                    c.Lib.RunWith(variant, ref p, ws, c.Stream);
+                    d.Down();
+                    c.Check($"Gemm decode down stride={stride} bucket={bucket} alpha={alpha} exact after cancellation",
+                        Compare.BytesEqual(d, expected, 0, d.Bytes), AlgoText(ws));
+                }
+            }
         }
     }
 
