@@ -149,7 +149,7 @@ op = "RmsNorm"
 [[ops.variants]]
 id = "rms-norm-flashinfer"
 source = "flashinfer"
-flags = ["deterministic", "batch_invariant"]
+flags = ["graph_capturable", "deterministic", "batch_invariant"]
 
 [ops.variants.constraints]
 sm_min = 80
@@ -195,7 +195,7 @@ op = "QkNorm"
 [[ops.variants]]
 id = "qk-norm-flashinfer"
 source = "flashinfer"
-flags = ["deterministic", "batch_invariant"]
+flags = ["graph_capturable", "deterministic", "batch_invariant"]
 
 [ops.variants.constraints]
 sm_min = 80
@@ -242,7 +242,7 @@ op = "Rope"
 [[ops.variants]]
 id = "rope-roost"
 source = "roost"
-flags = ["deterministic", "batch_invariant"]
+flags = ["graph_capturable", "deterministic", "batch_invariant"]
 
 [ops.variants.constraints]
 sm_min = 80
@@ -339,7 +339,7 @@ op = "SiluAndMul"
 [[ops.variants]]
 id = "silu-and-mul-flashinfer"
 source = "flashinfer"
-flags = ["deterministic", "batch_invariant"]
+flags = ["graph_capturable", "deterministic", "batch_invariant"]
 
 [ops.variants.constraints]
 sm_min = 80
@@ -385,7 +385,7 @@ op = "Gemm"
 [[ops.variants]]
 id = "gemm-cublaslt"
 source = "cublaslt"
-flags = ["deterministic", "batch_invariant", "needs_plan", "plan_per_shape"]
+flags = ["graph_capturable", "deterministic", "batch_invariant", "needs_plan", "plan_per_shape"]
 
 [ops.variants.constraints]
 sm_min = 80
@@ -487,7 +487,7 @@ op = "Embedding"
 [[ops.variants]]
 id = "embedding-roost"
 source = "roost"
-flags = ["deterministic", "batch_invariant"]
+flags = ["graph_capturable", "deterministic", "batch_invariant"]
 
 [ops.variants.constraints]
 sm_min = 80
@@ -534,7 +534,7 @@ op = "LmHead"
 [[ops.variants]]
 id = "lm-head-cublaslt"
 source = "cublaslt"
-flags = ["deterministic", "batch_invariant", "needs_plan", "plan_per_shape"]
+flags = ["graph_capturable", "deterministic", "batch_invariant", "needs_plan", "plan_per_shape"]
 
 [ops.variants.constraints]
 sm_min = 80
@@ -599,7 +599,7 @@ op = "CacheWrite"
 [[ops.variants]]
 id = "cache-write-roost"
 source = "roost"
-flags = ["deterministic", "batch_invariant"]
+flags = ["graph_capturable", "deterministic", "batch_invariant"]
 
 [ops.variants.constraints]
 sm_min = 80

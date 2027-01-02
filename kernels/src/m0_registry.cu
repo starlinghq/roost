@@ -19,11 +19,13 @@ constexpr uint32_t kNhdHnd = (1u << ROOST_LAYOUT_PAGED_NHD) | (1u << ROOST_LAYOU
 constexpr uint32_t kPages16To64 = (1u << 4) | (1u << 5) | (1u << 6);  // bit i is page size 2^i
 constexpr uint32_t kGroup4 = 1u << 3;                                 // bit i is i + 1 query heads per KV head
 
-// GRAPH_CAPTURABLE is not claimed yet: the graph replay check of the tests (the "graph" group) has not passed on hardware.
+// The graph tests cover the forward path after planning. Attention still uses a per-step plan.
 constexpr uint32_t kElementwise = ROOST_FLAG_DETERMINISTIC | ROOST_FLAG_BATCH_INVARIANT;
 
+constexpr uint32_t kGraphElementwise = kElementwise | ROOST_FLAG_GRAPH_CAPTURABLE;
+
 // Gemm and LmHead: a plan pins one cuBLASLt algorithm per shape bucket, so a row does not depend on the other rows of the call.
-constexpr uint32_t kPlannedGemm = ROOST_FLAG_DETERMINISTIC | ROOST_FLAG_BATCH_INVARIANT | ROOST_FLAG_NEEDS_PLAN | ROOST_FLAG_PLAN_PER_SHAPE;
+constexpr uint32_t kPlannedGemm = kGraphElementwise | ROOST_FLAG_NEEDS_PLAN | ROOST_FLAG_PLAN_PER_SHAPE;
 
 RoostConstraints Row(uint64_t act, uint64_t head_dim_mask, uint32_t alignment) {
   RoostConstraints c = {};
@@ -72,17 +74,17 @@ RoostConstraints WithKv(RoostConstraints c, uint64_t kv) {
 }
 
 const RoostOpEntry kEntries[] = {
-    Entry(ROOST_OP_RMS_NORM, kElementwise, "rms-norm-flashinfer", sizeof(RoostRmsNormParams), Row(kAct16, 0, 16),
+    Entry(ROOST_OP_RMS_NORM, kGraphElementwise, "rms-norm-flashinfer", sizeof(RoostRmsNormParams), Row(kAct16, 0, 16),
           roost_rms_norm_run),
-    Entry(ROOST_OP_QK_NORM, kElementwise, "qk-norm-flashinfer", sizeof(RoostQkNormParams), Row(kAct16, kHeadDim256, 16),
+    Entry(ROOST_OP_QK_NORM, kGraphElementwise, "qk-norm-flashinfer", sizeof(RoostQkNormParams), Row(kAct16, kHeadDim256, 16),
           roost_qk_norm_run),
-    Entry(ROOST_OP_ROPE, kElementwise, "rope-roost", sizeof(RoostRopeParams), Row(kAct16, kHeadDims, 2),
+    Entry(ROOST_OP_ROPE, kGraphElementwise, "rope-roost", sizeof(RoostRopeParams), Row(kAct16, kHeadDims, 2),
           roost_rope_run),
-    Entry(ROOST_OP_SILU_AND_MUL, kElementwise, "silu-and-mul-flashinfer", sizeof(RoostActAndMulParams),
+    Entry(ROOST_OP_SILU_AND_MUL, kGraphElementwise, "silu-and-mul-flashinfer", sizeof(RoostActAndMulParams),
           Row(kAct16, 0, 16), roost_silu_and_mul_run),
-    Entry(ROOST_OP_EMBEDDING, kElementwise, "embedding-roost", sizeof(RoostEmbeddingParams),
+    Entry(ROOST_OP_EMBEDDING, kGraphElementwise, "embedding-roost", sizeof(RoostEmbeddingParams),
           WithWeights(Row(kAct16 | Bit(ROOST_DTYPE_F32), 0, 2), kAct16 | Bit(ROOST_DTYPE_F32)), roost_embedding_run),
-    Entry(ROOST_OP_CACHE_WRITE, kElementwise, "cache-write-roost", sizeof(RoostCacheWriteParams),
+    Entry(ROOST_OP_CACHE_WRITE, kGraphElementwise, "cache-write-roost", sizeof(RoostCacheWriteParams),
           Paged(kHeadDim256, kAct16 | Bit(ROOST_DTYPE_F32), kNhdHnd, kPages16To64, 2), roost_cache_write_run),
     Entry(ROOST_OP_CACHE_COPY, kElementwise, "cache-copy-roost", sizeof(RoostCacheCopyParams),
           Paged(0, kAct16 | Bit(ROOST_DTYPE_F32) | Bit(ROOST_DTYPE_U8), kNhdHnd, 0, 1), roost_cache_copy_run),
