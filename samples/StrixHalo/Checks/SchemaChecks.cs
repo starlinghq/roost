@@ -35,6 +35,13 @@ internal static class SchemaChecks
         Check(Map, """{"generated":"secret"}""", "additionalProperties");
         Check(Map, "{}", "minProperties");
         Check(Map, """{"a":true,"b":true}""", "maxProperties");
+        // Each valid integer reaches the last of 128 alternatives. A long
+        // sequence exhausts the validation budget inside the dynamic map.
+        string branches = string.Concat(Enumerable.Repeat("""{"type":"null"},""", 127)) + """{"type":"integer"}""";
+        string expensive = """{"type":"object","additionalProperties":{"type":"array","items":{"anyOf":[""" +
+            branches + "]}}}";
+        Check(expensive, """{"generated":[1]}""");
+        Check(expensive, """{"generated":[""" + string.Join(',', Enumerable.Repeat(1, 1024)) + "]}", "complexity");
         const string Tuple = """{"type":"array","prefixItems":[{"const":"id"},{"anyOf":[{"type":"null"},{"enum":["A","B"]}]}],"items":false}""";
         Check(Tuple, """["id","A"]""");
         Check(Tuple, """["id",null]""");

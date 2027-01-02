@@ -313,10 +313,11 @@ internal sealed class SchemaRules(JsonElement root)
                     return new(path, "additionalProperties");
                 }
 
-                // The caller knows the map, but the model supplied the key.
-                if (Match(extra, item.Value, path, ref remaining) is not null)
+                // Hide generated keys, but never turn a resource limit into a
+                // correctable output error. Strict mode would retry the latter.
+                if (Match(extra, item.Value, path, ref remaining) is { } problem)
                 {
-                    return new(path, "additionalProperties");
+                    return new(path, problem.Rule == "complexity" ? problem.Rule : "additionalProperties");
                 }
             }
         }
