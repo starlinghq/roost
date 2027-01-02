@@ -148,6 +148,53 @@ RoostStatus BuildDescriptors(const Mm& mm, uint64_t m_for_layout, Descriptors* d
   return FromLt(cublasLtMatrixLayoutInit(ds->ld, out_t, mm.n, m_for_layout, mm.ldd), "layout D");
 }
 
+// Limit the SM86 tile preference to Qwen3.5 prefill projections on cuBLASLt 13.8.0.
+// Use the bucket, never the number of live rows. Keep the first heuristic for split-K,
+// other library versions and buckets without a consistent gain, including 8192 rows.
+bool PreferPrefillTile(const Mm& mm, uint64_t bucket, uint32_t op) {
+  return ROOST_SM == 86 && op == ROOST_OP_GEMM && (bucket == 2048 || bucket == 4096 || bucket == 16384) &&
+         mm.k == 1024 && (mm.n == 2048 || mm.n == 6144 || mm.n == 7168) &&
+         mm.in_dtype == ROOST_DTYPE_BF16 && mm.out_dtype == ROOST_DTYPE_BF16 && mm.transpose_b &&
+         mm.lda == mm.k && mm.ldb == mm.k && mm.ldd == mm.n && cublasLtGetVersion() == 130800;
+}
+
+int Config(const cublasLtMatmulAlgo_t& algo, cublasLtMatmulAlgoConfigAttributes_t key) {
+  int value = 0;
+  size_t written = 0;
+  if (cublasLtMatmulAlgoConfigGetAttribute(&algo, key, &value, sizeof(value), &written) != CUBLAS_STATUS_SUCCESS ||
+      written != sizeof(value)) {
+    return -1;
+  }
+  return value;
+}
+
+const cublasLtMatmulHeuristicResult_t& PrefillTile(const cublasLtMatmulHeuristicResult_t* options, int count,
+                                                 uint64_t cap, uint64_t bucket, uint64_t n) {
+  auto plain = [](const cublasLtMatmulAlgo_t& algo) {
+    return Config(algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM) == 1 &&
+           Config(algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME) == CUBLASLT_REDUCTION_SCHEME_NONE &&
+           Config(algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION) == 0;
+  };
+  const auto& first = options[0].algo;
+  const int id = Config(first, CUBLASLT_ALGO_CONFIG_ID);
+  if ((id != 6 && id != 21) || !plain(first) ||
+      Config(first, CUBLASLT_ALGO_CONFIG_TILE_ID) != CUBLASLT_MATMUL_TILE_256x128 ||
+      Config(first, CUBLASLT_ALGO_CONFIG_STAGES_ID) != CUBLASLT_MATMUL_STAGES_32x3) {
+    return options[0];
+  }
+  const int stages = bucket == 2048 && n != 2048 ? CUBLASLT_MATMUL_STAGES_UNDEFINED : CUBLASLT_MATMUL_STAGES_32x1;
+  for (int i = 1; i < count; ++i) {
+    const auto& candidate = options[i];
+    if (candidate.state == CUBLAS_STATUS_SUCCESS && candidate.workspaceSize <= cap && plain(candidate.algo) &&
+        Config(candidate.algo, CUBLASLT_ALGO_CONFIG_ID) == 5 &&
+        Config(candidate.algo, CUBLASLT_ALGO_CONFIG_TILE_ID) == CUBLASLT_MATMUL_TILE_128x128 &&
+        Config(candidate.algo, CUBLASLT_ALGO_CONFIG_STAGES_ID) == stages) {
+      return candidate;
+    }
+  }
+  return options[0];
+}
+
 // Chooses the algorithm for `mm` at M = bucket_m and fills the plan record.
 RoostStatus PlanMm(RoostContext* ctx, const Mm& mm, uint64_t bucket_m, uint64_t workspace_cap, uint32_t op,
                    PlanRecord* rec) {
@@ -182,16 +229,19 @@ RoostStatus PlanMm(RoostContext* ctx, const Mm& mm, uint64_t bucket_m, uint64_t 
   cublasLtMatmulPreferenceSetAttribute(ds.pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &al_b, sizeof(al_b));
   cublasLtMatmulPreferenceSetAttribute(ds.pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &al_c, sizeof(al_c));
   cublasLtMatmulPreferenceSetAttribute(ds.pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &al_d, sizeof(al_d));
-  cublasLtMatmulHeuristicResult_t result;
+  constexpr int kMaxChoices = ROOST_SM == 86 ? 8 : 1;
+  cublasLtMatmulHeuristicResult_t options[kMaxChoices];
+  const int requested = PreferPrefillTile(mm, bucket_m, op) ? kMaxChoices : 1;
   int found = 0;
   if (auto s = FromLt(cublasLtMatmulAlgoGetHeuristic(static_cast<cublasLtHandle_t>(ctx->cublaslt), ds.desc, ds.la,
-                                                     ds.lb, ds.lc, ds.ld, ds.pref, 1, &result, &found),
+                                                     ds.lb, ds.lc, ds.ld, ds.pref, requested, options, &found),
                       "heuristic")) {
     return s;
   }
   if (found < 1) {
     return Fail(ROOST_STATUS_UNSUPPORTED, "cuBLASLt returned no algorithm for this shape");
   }
+  const auto& result = found > 1 ? PrefillTile(options, found, cap, bucket_m, mm.n) : options[0];
   std::memset(rec, 0, sizeof(*rec));
   rec->magic = kPlanMagic;
   rec->op = op;

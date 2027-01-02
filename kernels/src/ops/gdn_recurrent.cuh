@@ -131,8 +131,14 @@ __device__ __forceinline__ void Prefetch(float4* dst, const float4* src, int sta
   __pipeline_commit();
 }
 
-__global__ void Update(const float4* __restrict__ packed, float* __restrict__ pool, Bf16* __restrict__ output,
-                       const int32_t* slots, const int32_t* cu, uint32_t n, int64_t pool_size, bool initial) {
+// Give the SM86 compiler room to keep several dependent updates in flight. The second
+// launch bound guides register allocation. Shared memory still limits resident blocks.
+__global__ void
+#if ROOST_SM == 86
+__launch_bounds__(kThreads, 3)
+#endif
+Update(const float4* __restrict__ packed, float* __restrict__ pool, Bf16* __restrict__ output,
+       const int32_t* slots, const int32_t* cu, uint32_t n, int64_t pool_size, bool initial) {
   const int b = blockIdx.x / kBlocks, h = blockIdx.y;
   const int start = cu[b], end = cu[b + 1];
   if (start < 0 || end <= start || end > static_cast<int>(n)) {

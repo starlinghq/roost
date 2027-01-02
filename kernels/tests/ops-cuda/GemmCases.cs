@@ -48,6 +48,10 @@ internal static unsafe class GemmCases
         LmHead(c, DType.F16, 4096, 1024, 4128, 2, 0f);
         LmHeadPinning(c);
         Rejections(c);
+        if (c.Sm == 86)
+        {
+            PrefillPinning(c);
+        }
     }
 
     internal static string AlgoText(WorkspaceSet ws)
@@ -270,6 +274,49 @@ internal static unsafe class GemmCases
             var over = p;
             over.M = bucket + 1;
             c.Check($"Gemm n={n} k={k}: m above the planned bucket -> INVALID_ARGUMENT", c.Lib.TryRunWith("gemm-cublaslt", ref over, ws, c.Stream) == (int)KernelStatus.InvalidArgument);
+        }
+    }
+
+    // Make each prefill plan with just one live row. The same plan must serve the full
+    // bucket and its prefixes, even when the tail of a 128-row tile is only partly live.
+    private static void PrefillPinning(Ctx c)
+    {
+        const string variant = "gemm-cublaslt";
+        const int k = 1024;
+        const int prefix = 129;
+        var rng = new Rng(317);
+        foreach (int n in new[] { 2048, 6144, 7168 })
+        {
+            using var b = new Buf(DType.BF16, (long)n * k).Randn(rng, 1.0 / Math.Sqrt(k));
+            b.Up();
+            foreach (int bucket in new[] { 2048, 4096, 8192, 16384 })
+            {
+                using var a = new Buf(DType.BF16, (long)bucket * k).Randn(rng);
+                using var d = new Buf(DType.BF16, (long)bucket * n);
+                a.Up();
+                var p = new GemmParams
+                {
+                    StructSize = (uint)sizeof(GemmParams), A = a.DevSpan, B = b.DevSpan, D = d.DevSpan,
+                    M = 1, N = (ulong)n, K = k, TransposeB = 1, Alpha = 1f, ShapeBucket = (uint)bucket,
+                };
+                using WorkspaceSet ws = c.Lib.MakeWorkspace(variant, ref p);
+                c.Lib.PlanWith(variant, ref p, ws, c.Stream);
+                p.M = (ulong)bucket;
+                c.Lib.RunWith(variant, ref p, ws, c.Stream);
+                using var expected = new Buf(DType.BF16, (long)prefix * n);
+                Cuda.ToHost(expected.Host, d.Dev, expected.Bytes);
+                foreach (int m in new[] { 1, prefix })
+                {
+                    p.M = (ulong)m;
+                    using var part = new Buf(DType.BF16, (long)m * n);
+                    part.FillDevice(0xFF);
+                    p.D = part.DevSpan;
+                    c.Lib.RunWith(variant, ref p, ws, c.Stream);
+                    part.Down();
+                    c.Check($"Gemm prefill n={n} bucket={bucket} m={m} matches full rows bitwise",
+                        Compare.BytesEqual(part, expected, 0, part.Bytes), AlgoText(ws));
+                }
+            }
         }
     }
 
