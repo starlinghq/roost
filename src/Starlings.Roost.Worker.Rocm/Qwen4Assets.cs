@@ -14,7 +14,10 @@ internal static class Qwen4Assets
     internal static bool DraftEnabled => Environment.GetEnvironmentVariable("ROOST_STRIX_MTP") == "1";
     internal const string Tokenizer = "tokenizer/tokenizer.json";
     internal const string GrammarDirectory = "ROOST_STRIX_GRAMMAR_DIRECTORY";
-    internal const byte SchemaMask = 1, JsonMask = 2, PartialMask = 3;
+    internal const byte SchemaMask = 1, JsonMask = 2, PartialMask = 3, StaleFeedback = 4;
+    // Impossible as a UTF-8 schema prefix. Followed by the prior request id and resident length.
+    internal const byte FeedbackMarker = 0xff;
+    internal const int FeedbackBytes = 1 + sizeof(ulong) + sizeof(int);
     internal static string GrammarFile(string directory, ulong handle) =>
         Path.Combine(directory, handle.ToString("x16", System.Globalization.CultureInfo.InvariantCulture));
     internal const string ModelHash = "b1316f17e622439b1f1e004296c69e53b026055f1816e80210478f66ac39f49e";

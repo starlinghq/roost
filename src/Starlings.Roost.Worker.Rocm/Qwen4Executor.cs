@@ -19,6 +19,7 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
     private Qwen4? _model;
     private Qwen4Grammar? _grammar;
     private ulong _handle;
+    private int _prefix;
     private int _slot = -1;
     private readonly int[] _verified = new int[Qwen4.VerifyRows];
     private int _next, _count;
@@ -108,20 +109,38 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
         var sequence = step.Sequences[0];
         if (sequence.PositionOffset == 0)
         {
-            _next = _count = 0;
-            _expected = -1;
-            _sampleWindow = false;
+            bool ended = _grammar?.Ended == true;
             try
             {
                 _grammar?.Reset(sequence.Handle);
+                if (_grammar?.Parent is { } parent)
+                {
+                    // This worker owns one contiguous slot. A different submission may
+                    // have reached it after the host claimed the single-use ticket.
+                    if (!ended || _next != _count || _handle != parent.Handle || _slot != sequence.LoraSlot ||
+                        model.Position != parent.Prefix || parent.Prefix <= 0)
+                    {
+                        _grammar.RejectFeedback();
+                        return StepOutcome.Recoverable((int)PlanRejection.Malformed);
+                    }
+
+                    _prefix = model.Position;
+                }
+                else
+                {
+                    _prefix = 0;
+                    _canDraft = Qwen4Assets.DraftEnabled;
+                    model.Reset(sequence.LoraSlot, _canDraft);
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
             {
                 return StepOutcome.Recoverable((int)PlanRejection.Malformed);
             }
 
-            _canDraft = Qwen4Assets.DraftEnabled;
-            model.Reset(sequence.LoraSlot, _canDraft);
+            _next = _count = 0;
+            _expected = -1;
+            _sampleWindow = false;
             _slot = sequence.LoraSlot;
             _handle = sequence.Handle;
         }
@@ -130,7 +149,7 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
         // position and the token we just emitted may consume that prefix.
         int pending = _count - _next;
         if (_slot != sequence.LoraSlot || _handle != sequence.Handle
-            || sequence.PositionOffset != model.Position - pending || sequence.KvLength > Qwen4.Capacity)
+            || sequence.PositionOffset != model.Position - pending - _prefix || sequence.KvLength > Qwen4.Capacity - _prefix)
         {
             return StepOutcome.Recoverable((int)PlanRejection.OutOfRange);
         }
@@ -188,7 +207,7 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
                     var draw = Draw(step, input[^1], _windowLogits.AsSpan(_next * Qwen4.Vocab, Qwen4.Vocab));
                     _expected = draw.Tokens[0];
                     ++_next;
-                    if (_next == _count || _verified[_next] != _expected)
+                    if (_next == _count || _verified[_next] != _expected || _grammar?.Ended == true)
                     {
                         model.Accept(_verified.AsSpan(0, _count), _next, _previous);
                         _count = _next = 0;

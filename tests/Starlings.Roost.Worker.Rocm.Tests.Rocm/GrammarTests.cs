@@ -133,6 +133,7 @@ internal static class GrammarTests
         mask = grammar.Allowed(seven);
         Require(Permits(mask, 248046) && !Permits(mask, seven));
         grammar.Accept(248046);
+        Require(grammar.Ended && grammar.Parent is null);
 
         grammar.Reset(1);
         File.Delete(file);
@@ -149,6 +150,13 @@ internal static class GrammarTests
         Require(File.ReadAllBytes(file)[0] == Qwen4Assets.JsonMask);
         grammar.Reset(2);
         Require(!grammar.Registered);
+        File.WriteAllBytes(file, [0, Qwen4Assets.FeedbackMarker, 19, 1, 0, 0, 0, 0, 0, 0, 10, 2, 0, 0]);
+        grammar.Reset(1);
+        Require(grammar.Registered && grammar.Parent == (275UL, 522) && !grammar.Ended);
+        grammar.RejectFeedback();
+        Require(File.ReadAllBytes(file)[0] == Qwen4Assets.StaleFeedback);
+        grammar.Reset(2);
+        Require(grammar.Parent is null && !grammar.Ended && !grammar.Registered);
     }
 
     private static bool Permits(ReadOnlySpan<uint> mask, int token) => (mask[token >> 5] & (1u << (token & 31))) != 0;
