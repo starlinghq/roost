@@ -5,8 +5,7 @@ using Roost.KernelOps.Tests.Cuda;
 string? library = null, logPath = null;
 string checkpoint = Environment.GetEnvironmentVariable("ROOST_QWEN35_SAFETENSORS")
     ?? "/home/mark/Projects/roost-wave3/envs/R-013/hub/model.safetensors-00001-of-00001.safetensors";
-// "graph" is opt-in (--filter graph): its first run died with a glibc abort from a harness bug (see kernels/README.md), and it has not been rerun.
-var groups = new HashSet<string>(["norm", "rope", "data", "argmax", "invariance", "gemm", "attention", "real"]);
+var groups = new HashSet<string>(["norm", "rope", "data", "argmax", "invariance", "gemm", "attention", "real", "graph"]);
 for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
