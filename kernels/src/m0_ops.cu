@@ -524,7 +524,46 @@ __global__ void ArgmaxKernel(const float* logits, int32_t* ids, uint32_t vocab, 
   }
 }
 
-RoostStatus ArgmaxRun(const void* params, void* stream) {
+// A single long row leaves most of SM86 idle with one block. Reduce independent stripes
+// into an optional 1 KiB workspace, then reduce their winners in a single warp.
+constexpr int kPartialThreads = 256;
+constexpr int kParts = 128;
+
+__global__ void PartialArgmax(const float* logits, uint32_t vocab, Winner* result) {
+  __shared__ Winner partial[8];
+  Winner best{-CUDART_INF_F, INT_MAX};
+#pragma unroll 4
+  for (uint32_t i = blockIdx.x * kPartialThreads + threadIdx.x; i < vocab; i += kPartialThreads * kParts) {
+    best.Consider(logits[i], static_cast<int>(i));
+  }
+  best.ReduceWarp();
+  if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = best;
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    best = threadIdx.x < 8 ? partial[threadIdx.x] : Winner{-CUDART_INF_F, INT_MAX};
+    best.ReduceWarp();
+    if (threadIdx.x == 0) result[blockIdx.x] = best;
+  }
+}
+
+__global__ void FinishArgmax(const Winner* partial, int32_t* ids) {
+  Winner best = partial[threadIdx.x];
+#pragma unroll
+  for (int i = 32; i < kParts; i += 32) {
+    const Winner w = partial[threadIdx.x + i];
+    best.Consider(w.value, w.index);
+  }
+  best.ReduceWarp();
+  if (threadIdx.x == 0) ids[0] = best.index == INT_MAX ? 0 : best.index;
+}
+
+constexpr uint64_t kPartialBytes = kParts * sizeof(Winner);
+
+bool UsePartials(const RoostArgmaxParams& p) {
+  return ROOST_SM == 86 && p.rows == 1 && p.vocab >= 65536;
+}
+
+RoostStatus ArgmaxRun(const void* params, const RoostWorkspace* ws, void* stream) {
   constexpr char kOp[] = "Argmax";
   if (auto s = CheckHeader(params, sizeof(RoostArgmaxParams), kOp)) return s;
   const auto& p = *static_cast<const RoostArgmaxParams*>(params);
@@ -541,6 +580,15 @@ RoostStatus ArgmaxRun(const void* params, void* stream) {
     if (!Aligned(p.logits.address, 4) || !Aligned(p.ids.address, 4)) {
       return Fail(ROOST_STATUS_INVALID_ARGUMENT, "Argmax: logits and ids must be 4-byte aligned");
     }
+    if (UsePartials(p) && ws != nullptr && ws->device != nullptr && ws->device_bytes >= kPartialBytes &&
+        Aligned(ws->device, alignof(Winner))) {
+      auto* partial = static_cast<Winner*>(ws->device);
+      PartialArgmax<<<kParts, kPartialThreads, 0, ToStream(stream)>>>(
+          static_cast<const float*>(p.logits.address), p.vocab, partial);
+      if (auto status = FromCuda(cudaGetLastError())) return status;
+      FinishArgmax<<<1, 32, 0, ToStream(stream)>>>(partial, static_cast<int32_t*>(p.ids.address));
+      return FromCuda(cudaGetLastError());
+    }
     ArgmaxKernel<<<p.rows, kArgmaxThreads, 0, ToStream(stream)>>>(
         static_cast<const float*>(p.logits.address), static_cast<int32_t*>(p.ids.address), p.vocab, stride);
     return FromCuda(cudaGetLastError());
@@ -550,8 +598,19 @@ RoostStatus ArgmaxRun(const void* params, void* stream) {
 }  // namespace roost_m0
 
 extern "C" {
-RoostStatus roost_argmax_run(RoostContext*, const void* p, const RoostWorkspace*, void* s) {
-  return roost_m0::ArgmaxRun(p, s);
+RoostStatus roost_argmax_workspace(RoostContext*, const void* params, RoostWorkspaceSizes* sizes) {
+  using namespace roost_m0;
+  if (auto s = CheckHeader(params, sizeof(RoostArgmaxParams), "Argmax")) return s;
+  if (sizes == nullptr) return Fail(ROOST_STATUS_INVALID_ARGUMENT, "Argmax: sizes is NULL");
+  const auto& p = *static_cast<const RoostArgmaxParams*>(params);
+  sizes->device_bytes = UsePartials(p) ? kPartialBytes : 0;
+  sizes->device_alignment = alignof(Winner);
+  sizes->pinned_host_bytes = 0;
+  sizes->plan_bytes = 0;
+  return ROOST_STATUS_OK;
+}
+RoostStatus roost_argmax_run(RoostContext*, const void* p, const RoostWorkspace* w, void* s) {
+  return roost_m0::ArgmaxRun(p, w, s);
 }
 RoostStatus roost_rms_norm_run(RoostContext* c, const void* p, const RoostWorkspace* w, void* s) {
   return roost_m0::RmsNormRun(c, p, w, s);

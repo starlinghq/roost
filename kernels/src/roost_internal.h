@@ -32,6 +32,7 @@ extern "C" RoostStatus roost_residual_run(RoostContext* ctx, const void* params,
 
 // The M0 ops of R-017: each op's entry points and the entries that register them (m0_registry.cu).
 extern "C" {
+RoostStatus roost_argmax_workspace(RoostContext*, const void*, RoostWorkspaceSizes*);
 RoostStatus roost_argmax_run(RoostContext*, const void*, const RoostWorkspace*, void*);
 RoostStatus roost_rms_norm_run(RoostContext*, const void*, const RoostWorkspace*, void*);
 RoostStatus roost_qk_norm_run(RoostContext*, const void*, const RoostWorkspace*, void*);

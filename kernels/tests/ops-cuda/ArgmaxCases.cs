@@ -9,7 +9,7 @@ internal static unsafe class ArgmaxCases
 
     public static void Run(Ctx c)
     {
-        foreach (int vocab in new[] { 1, 31, 32, 33, 1023, 1024, 1025, 248320 })
+        foreach (int vocab in new[] { 1, 31, 32, 33, 1023, 1024, 1025, 65535, 65536, 65537, 248320 })
         {
             Rows(c, vocab, 0);
             Rows(c, vocab, vocab + 5);
@@ -75,6 +75,21 @@ internal static unsafe class ArgmaxCases
 
         ids.Down();
         c.Report(Compare.Bits($"{name} rows run separately", ids, want));
+
+        if (vocab >= 65535)
+        {
+            ids.FillDevice(0xff);
+            using WorkspaceSet ws = c.Lib.MakeWorkspace(Variant, ref p);
+            for (int r = 0; r < rows; r++)
+            {
+                p.Logits.Address = logits.Dev + (r * pitch * sizeof(float));
+                p.Ids.Address = ids.Dev + (r * sizeof(int));
+                c.Lib.RunWith(Variant, ref p, ws, c.Stream);
+            }
+
+            ids.Down();
+            c.Report(Compare.Bits($"{name} rows with shared workspace", ids, want));
+        }
     }
 
     private static void Refusals(Ctx c)
