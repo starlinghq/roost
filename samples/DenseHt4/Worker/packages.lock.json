@@ -4,22 +4,22 @@
     "net10.0": {
       "Starlings.Runtime.Cuda": {
         "type": "Direct",
-        "requested": "[0.7.0-preview.2, 0.7.0-preview.2]",
-        "resolved": "0.7.0-preview.2",
-        "contentHash": "wrGhzmSRwD+d5Tj3Q8+hWXXUtvsBmWnvbAFF0we1OclfB2t4ulBlla//lRsCFaXMJ1ZE3lF3wv3AmXJCwKMWrg==",
+        "requested": "[0.7.0-preview.3, 0.7.0-preview.3]",
+        "resolved": "0.7.0-preview.3",
+        "contentHash": "/tJcyO4ljzJP9xVbrCYHztDDCiKFIIm85lOHunrIK/m0PNAgV/oyjhRtrQGjjAwpBT8Zk2BDnfoCWi2V3pvMCw==",
         "dependencies": {
-          "Starlings.Quantization": "[0.7.0-preview.2]",
-          "Starlings.Weights": "[0.7.0-preview.2]"
+          "Starlings.Quantization": "[0.7.0-preview.3]",
+          "Starlings.Weights": "[0.7.0-preview.3]"
         }
       },
       "Starlings.Runtime.Rocm": {
         "type": "Direct",
-        "requested": "[0.7.0-preview.2, 0.7.0-preview.2]",
-        "resolved": "0.7.0-preview.2",
-        "contentHash": "KOKyIEc1nRPfX/KybL4e9S8WXH/9I/PKRuhngKeJjNV2ITghZb56EQRBitH1qQqfCMOBHMWlma5G2N/WzB95lA==",
+        "requested": "[0.7.0-preview.3, 0.7.0-preview.3]",
+        "resolved": "0.7.0-preview.3",
+        "contentHash": "Eqs5lVX9EZ/KzjE2Cqi5OkSdMDKPTA3yJtvkjJyEJPTFY6lYLXmKTAoLz1ZLODr6bwvyzHyN9slg93fQDpyi4Q==",
         "dependencies": {
-          "Starlings.Quantization": "[0.7.0-preview.2]",
-          "Starlings.Weights": "[0.7.0-preview.2]"
+          "Starlings.Quantization": "[0.7.0-preview.3]",
+          "Starlings.Weights": "[0.7.0-preview.3]"
         }
       },
       "Starlings.Acquisition": {
@@ -29,13 +29,13 @@
       },
       "Starlings.Quantization": {
         "type": "Transitive",
-        "resolved": "0.7.0-preview.2",
-        "contentHash": "VlES7T6+J7rRB404y72zH33apHXgWItQUKh/oHVmSSquSkNP67AQRxV96uDpWF/f3zzebfOaV5JR9zO7fuHEuw=="
+        "resolved": "0.7.0-preview.3",
+        "contentHash": "4t4TVwy1/wqEv8L3KxAyQOsguwayEm45bRauClFVvdplGfZoEcHlX82O/V5tTrrEGQ92gnNfbv1LsgxGev7VLw=="
       },
       "Starlings.Weights": {
         "type": "Transitive",
-        "resolved": "0.7.0-preview.2",
-        "contentHash": "mVUn7Mz4UdcBBODobjlj2twTjz6BTvNrOxzybCDGVd8R69zS4fRgCVaindNPERUVrgxJACuutqHNRuv/jG4oTQ=="
+        "resolved": "0.7.0-preview.3",
+        "contentHash": "GsPJVAiZ8dy2oOR12hA7SvUEeTuGl3SRDf44vYPRikAiFRX3Fso+BN3nmrcndHarhG68NLhvjZKF26myIEKYfQ=="
       },
       "Tomlyn": {
         "type": "Transitive",

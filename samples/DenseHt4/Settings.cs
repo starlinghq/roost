@@ -6,11 +6,11 @@ using Starlings.Weights;
 internal sealed class Settings
 {
     internal const int Block = 16;
-    internal const int StepTokens = 128;
+    internal const int StepTokens = 512;
     internal readonly string Root, Manifest;
     internal readonly bool Cuda;
     internal readonly DenseBundle Bundle;
-    internal readonly int Blocks;
+    internal readonly int Blocks, Slots;
     internal readonly ImmutableArray<byte> Identity;
 
     internal Settings(string root, string backend, string workerAssembly, int capacity)
@@ -24,6 +24,13 @@ internal sealed class Settings
         };
         Manifest = DenseBundle.Digest(Path.Combine(Root, DenseBundle.Manifest));
         Bundle = DenseBundle.Open(Root, Manifest);
+        string? configured = Environment.GetEnvironmentVariable("ROOST_DENSE_SEQUENCES");
+        Slots = configured == null ? 1 : int.Parse(configured, System.Globalization.CultureInfo.InvariantCulture);
+        if (Slots is < 1 or > 4 || (Slots > 1 && Bundle.Profile.Family != Gemma4Unified.Group32))
+        {
+            throw new ArgumentException("Multiple sequence slots require Gemma Unified group-32 weights and at most four slots.");
+        }
+
         Blocks = (capacity == 0 ? Math.Min(Bundle.Profile.Context, 4096) : capacity) / Block;
         if (Blocks < 1 || Blocks * Block > Math.Min(Bundle.Profile.Context, 65536) || capacity % Block != 0)
         {
@@ -37,6 +44,6 @@ internal sealed class Settings
             + DenseBundle.Digest(Path.Combine(directory, "Starlings.Weights.dll"))
             + DenseBundle.Digest(Path.Combine(directory, "Starlings.Quantization.dll"));
         Identity = [.. SHA256.HashData(Encoding.UTF8.GetBytes(
-            FormattableString.Invariant($"{backend}:{Blocks}:{Manifest}:{digest}")))];
+            FormattableString.Invariant($"{backend}:{Blocks}:{Slots}:{Manifest}:{digest}")))];
     }
 }

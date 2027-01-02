@@ -9,7 +9,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../../src/Starlings.Roost.Server/Starlings.Roost.Server.csproj" />
-    <PackageReference Include="Starlings.Weights" Version="[0.7.0-preview.2]" />
+    <PackageReference Include="Starlings.Weights" Version="[0.7.0-preview.3]" />
     <Compile Include="../Settings.cs" Link="Settings.cs" />
+    <Compile Include="../MediaInput.cs" Link="MediaInput.cs" />
   </ItemGroup>
 </Project>
