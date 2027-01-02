@@ -80,6 +80,8 @@ internal static unsafe class ArgmaxCases
         {
             ids.FillDevice(0xff);
             using WorkspaceSet ws = c.Lib.MakeWorkspace(Variant, ref p);
+            ulong expectedBytes = c.Sm == 86 && vocab >= 65536 ? 1024UL : 0UL;
+            c.Check($"{name} workspace bytes", ws.Sizes.DeviceBytes == expectedBytes, $"got {ws.Sizes.DeviceBytes}, expected {expectedBytes}");
             for (int r = 0; r < rows; r++)
             {
                 p.Logits.Address = logits.Dev + (r * pitch * sizeof(float));

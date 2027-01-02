@@ -6,7 +6,8 @@
 // error grows with the position (see Rope below), and C1's slot_mapping CacheWrite and block-pair CacheCopy do not match
 // FlashInfer's append API (S2).
 //
-// Every call is a single kernel launch on the caller's stream: no allocation, no synchronisation, no workspace.
+// All kernels run on the caller's stream without allocation or synchronisation. Large single-row Argmax
+// can use a second launch with caller-supplied scratch. Other paths require no workspace.
 // A device-side bound that cannot be reported (an out-of-range token id, slot or block pair) makes the kernel skip or
 // zero that item instead of reading or writing outside its buffer: a bad id never becomes a fault.
 
