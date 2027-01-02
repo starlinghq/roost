@@ -53,6 +53,30 @@ With a named schema, `strict:true` and an explicit `max_tokens` or `max_completi
 
 Paths are JSON Pointers relative to the schema or the generated value. An empty path denotes the root. For example, `/changes/2/line` with `minimum` identifies the third change's line number. Undeclared properties are reported at the parent object so generated keys and values stay private.
 
+### Constrained decoding on gfx1151
+
+The Strix sample has an experimental token mask for `json_object` and `json_schema`. To enable it, build the existing [native grammar engine](../../native/roost-grammar/README.md) from the locked sources and copy its shared library beside the ROCm worker. After the .NET builds above, run these steps before the GPU lease command. Keep the native library and tokenizer read-only during serving.
+
+```bash
+(cd native/roost-grammar && cargo build --release --locked && cargo test --release --locked)
+cp native/roost-grammar/target/release/libroost_grammar.so "$(dirname "$worker")/"
+export ROOST_STRIX_GRAMMAR=1
+```
+
+By default the sample uses final validation alone. With the switch enabled, startup requires the native library. Each structured attempt gets a separate matcher. Reasoning remains unrestricted until the closing think token. For greedy generation, the worker checks the best target token against the mask. If it is disallowed, a HIP reduction selects the highest allowed score on that row. Temperature sampling applies the mask before top-k and probability filtering. Only accepted target tokens advance the matcher. Plain chat keeps its original path.
+
+The `X-Roost-Constraint` response header reports which mask the worker applied. All modes still require the complete answer to pass the host validator. The `strict` option controls retries independently.
+
+| Header value | During generation |
+| --- | --- |
+| `schema` | The native engine compiled the supplied schema. It uses a fixed property order, preferring the order of the required fields, and permits optional spaces after commas and colons. |
+| `partial` | The host checks `uniqueItems` on the complete array. The engine compiles the remaining constraints. |
+| `json` | Object syntax for `json_object`, or JSON syntax if the native compiler cannot represent a validated schema. |
+
+This integration is specific to the Strix host and its custom worker. They must share a writable Linux `/dev/shm`. The host creates a private directory and registers only the schema under the sequence handle before submitting the request. The worker acknowledges the first constrained target draw. The host unlinks the registration after each attempt, including cancellations, and withholds unconfirmed answers. Request text cannot register a grammar. This leaves the shared step format unchanged.
+
+The [ROCm test executable](../../tests/Starlings.Roost.Worker.Rocm.Tests.Rocm) accepts `--grammar "$MODEL_DIRECTORY"` for CPU mask checks when the native library is beside the test executable. Run `--masked-top` through the GPU lease on a free gfx1151 device to compare the HIP reduction with CPU selection.
+
 ### Supported schema subset
 
 | Scope | Constraints |

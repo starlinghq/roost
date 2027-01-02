@@ -8,6 +8,12 @@ internal static class Program
 {
     private static void Main(string[] args)
     {
+        if (args is ["--grammar", var modelDirectory])
+        {
+            GrammarTests.Run(modelDirectory);
+            return;
+        }
+
         if (args is ["--peft"])
         {
             AdapterTests.Run();
@@ -83,6 +89,12 @@ internal static class Program
         }
 
         using var gpu = new HipSession();
+        if (args is ["--masked-top"])
+        {
+            GrammarTests.CheckReduction(gpu);
+            return;
+        }
+
         if (args is ["--gqa"])
         {
             GqaTests.Run(gpu);

@@ -46,6 +46,7 @@ internal sealed partial class Qwen4 : IDisposable
     private readonly DeviceSpan _normalized, _low, _gate, _inject, _mixed;
     private readonly DeviceSpan _qkv, _z, _a, _b, _values, _result, _tableRow, _pleHistory;
     private readonly DeviceSpan _logits, _rotated, _partial;
+    private DeviceSpan _tokenMask;
     private readonly DeviceSpan _groups, _expertIds, _expertGates, _expertWeights, _gateUp, _active, _expertOut;
     private readonly DeviceSpan _sharedGate, _sharedUp, _shared, _sharedOut, _sharedWeight;
     private int _position;
@@ -594,11 +595,11 @@ internal sealed partial class Qwen4 : IDisposable
     internal void Forward(ReadOnlySpan<int> tokens, Span<float> logits)
         => ForwardCore(tokens, logits, []);
 
-    internal int Greedy(ReadOnlySpan<int> tokens)
+    internal int Greedy(ReadOnlySpan<int> tokens, Qwen4Grammar? grammar = null)
     {
         Span<int> top = stackalloc int[1];
         ForwardCore(tokens, [], [], top);
-        return top[0];
+        return grammar is null ? top[0] : Constrain(grammar, tokens[^1], top[0], 0);
     }
 
     private void ForwardCore(ReadOnlySpan<int> tokens, Span<float> logits, Span<int> verified, Span<int> top = default, bool verifyScores = false)

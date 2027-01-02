@@ -7,7 +7,7 @@ using Starlings.Roost.Strix;
 /// <summary>Validate the complete chat message before any JSON content reaches the caller.</summary>
 internal static class StructuredChat
 {
-    internal static async Task HandleAsync(HttpContext context, RequestDelegate next)
+    internal static async Task HandleAsync(HttpContext context, RequestDelegate next, MaskDirectory? masks = null)
     {
         var request = context.Request;
         if (!HttpMethods.IsPost(request.Method) ||
@@ -104,12 +104,12 @@ internal static class StructuredChat
                 return;
             }
 
-            await GenerateAsync(context, next, body, contract, stream, usage);
+            await GenerateAsync(context, next, body, contract, stream, usage, masks);
         }
     }
 
     private static async Task GenerateAsync(HttpContext context, RequestDelegate next, JsonObject body,
-        JsonContract contract, bool stream, bool usage)
+        JsonContract contract, bool stream, bool usage, MaskDirectory? masks)
     {
         var response = context.Response;
         var ct = context.RequestAborted;
@@ -118,6 +118,7 @@ internal static class StructuredChat
         {
             ct.ThrowIfCancellationRequested();
             using var captured = new MemoryStream();
+            using var registration = masks?.Begin(contract.Schema);
             await CaptureAsync(context, next, body, captured);
             ct.ThrowIfCancellationRequested();
             captured.Position = 0;
@@ -136,6 +137,18 @@ internal static class StructuredChat
                 await ErrorAsync(context, 422, "incomplete_output",
                     "Structured output did not finish. Check the context and generation budgets.", "max_tokens", attempts: attempts);
                 return;
+            }
+
+            if (registration is not null)
+            {
+                if (registration.Mode is not { } mode)
+                {
+                    await ErrorAsync(context, 422, "incomplete_output",
+                        "The worker did not confirm a constrained answer.", "response_format", attempts: attempts);
+                    return;
+                }
+
+                response.Headers["X-Roost-Constraint"] = mode;
             }
 
             JsonIssue? failure = null;

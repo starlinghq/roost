@@ -59,17 +59,24 @@ var profile = new RoostModelProfile
         },
     ],
 };
+using var masks = Environment.GetEnvironmentVariable("ROOST_STRIX_GRAMMAR") == "1" ? new MaskDirectory() : null;
 var options = new RoostChatClientOptions
 {
     Model = profile,
     Worker = new RoostWorkerOptions
     {
-        Command = new WorkerCommand { FileName = worker, Arguments = root is null ? [directory] : [directory, root] },
+        Command = new WorkerCommand
+        {
+            FileName = worker,
+            Arguments = root is null ? [directory] : [directory, root],
+            Environment = ImmutableDictionary<string, string>.Empty.Add(Qwen4Assets.GrammarDirectory, masks?.Root ?? ""),
+        },
+        BeforeSubmit = masks is null ? null : masks.Register,
         Sampler = RoostSampler.Cpu,
     },
 };
 await using var client = await RoostChatClient.StartAsync(options).ConfigureAwait(false);
 await using var app = RoostServer.Create(client, new RoostServerOptions { Port = port });
-app.Use(StructuredChat.HandleAsync);
+app.Use((HttpContext context, RequestDelegate next) => StructuredChat.HandleAsync(context, next, masks));
 await app.RunAsync().ConfigureAwait(false);
 return 0;

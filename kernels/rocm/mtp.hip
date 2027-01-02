@@ -126,15 +126,17 @@ __device__ inline void argmax_pair(float& best, int& id, float next, int j) {
 
 // Two-stage greedy reduction. Return the lowest token ID on ties and
 // ignore NaNs and -infinity just as the reference sampler does.
-extern "C" __global__ void top_one(Step p) {
+template<bool masked>
+__device__ __forceinline__ void reduce_top_one(Step p) {
     __shared__ float peaks[8];
     __shared__ int ids[8];
     unsigned lane = threadIdx.x & 31, wave = threadIdx.x/32, row = blockIdx.y;
     float best = -__builtin_inff();
     int id = -1;
     for (unsigned j = ix(); j < p.x; j += gridDim.x*256) {
-        unsigned idx = row*p.x+j;
-        int token = p.b ? reinterpret_cast<int*>(p.b)[idx] : int(j);
+        unsigned idx = (masked ? unsigned(p.y) : row)*p.x+j;
+        if (masked && !(reinterpret_cast<const unsigned*>(p.b)[j >> 5] & (1u << (j & 31)))) continue;
+        int token = !masked && p.b ? reinterpret_cast<int*>(p.b)[idx] : int(j);
         argmax_pair(best, id, p.a[idx], token);
     }
     for (int d=16; d; d>>=1)
@@ -158,7 +160,7 @@ extern "C" __global__ void top_one(Step p) {
 
     // One partial normalizer per workgroup, rescaled to the global maximum
     // in the second pass. Only the draft scheduling hint uses these sums.
-    if (p.e) {
+    if (!masked && p.e) {
         __shared__ float mass_sums[8];
         __shared__ float peak;
         if (!threadIdx.x) peak = best;
@@ -174,6 +176,16 @@ extern "C" __global__ void top_one(Step p) {
             else p.e[256+blockIdx.x] = __builtin_isfinite(peak) ? mass : 0.f;
         }
     }
+}
+
+extern "C" __global__ void top_one(Step p) {
+    reduce_top_one<false>(p);
+}
+
+// Only rerun selection for the target row whose unconstrained winner was
+// rejected. The second pass uses the usual partial scores and global IDs.
+extern "C" __global__ void masked_top_one(Step p) {
+    reduce_top_one<true>(p);
 }
 
 // Experimental draft-only index. Decode one input column and 128

@@ -12,6 +12,8 @@ internal sealed class JsonContract
 
     internal bool Strict { get; }
 
+    internal string? Schema { get; }
+
     internal JsonContract(JsonElement format)
     {
         if (format.ValueKind != JsonValueKind.Object || !format.TryGetProperty("type", out var type))
@@ -54,6 +56,7 @@ internal sealed class JsonContract
             throw new JsonException();
         }
 
+        Schema = schema;
         _rules = new SchemaRules(root);
         SchemaIssue = _rules.Check();
         Strict = spec.TryGetProperty("strict", out var strict) && strict.GetBoolean();

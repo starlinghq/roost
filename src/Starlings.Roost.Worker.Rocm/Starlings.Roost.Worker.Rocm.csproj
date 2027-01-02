@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Starlings.Roost.Ops/Starlings.Roost.Ops.csproj" />
+    <ProjectReference Include="../Starlings.Roost.Native/Starlings.Roost.Native.csproj" />
     <ProjectReference Include="../Starlings.Roost.Worker/Starlings.Roost.Worker.csproj" />
     <EmbeddedResource Include="../../kernels/rocm/strix.hip" LogicalName="strix.hip" />
     <EmbeddedResource Include="../../kernels/rocm/qwen4.hip" LogicalName="qwen4.hip" />
