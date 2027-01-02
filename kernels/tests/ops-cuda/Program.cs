@@ -1,12 +1,12 @@
 using Roost.KernelOps.Tests.Cuda;
 
-// Usage: Roost.KernelOps.Tests.Cuda <library> [--filter norm,rope,data,invariance,gemm,attention,real,graph] [--log path] [--checkpoint model.safetensors]
+// Usage: Roost.KernelOps.Tests.Cuda <library> [--filter norm,rope,data,argmax,invariance,gemm,attention,real,graph] [--log path] [--checkpoint model.safetensors]
 // Run through tools/gpu-lease (kernels/README.md). Exit code 0 when every case passed.
 string? library = null, logPath = null;
 string checkpoint = Environment.GetEnvironmentVariable("ROOST_QWEN35_SAFETENSORS")
     ?? "/home/mark/Projects/roost-wave3/envs/R-013/hub/model.safetensors-00001-of-00001.safetensors";
 // "graph" is opt-in (--filter graph): its first run died with a glibc abort from a harness bug (see kernels/README.md), and it has not been rerun.
-var groups = new HashSet<string>(["norm", "rope", "data", "invariance", "gemm", "attention", "real"]);
+var groups = new HashSet<string>(["norm", "rope", "data", "argmax", "invariance", "gemm", "attention", "real"]);
 for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
@@ -54,6 +54,7 @@ void Group(string name, Action<Ctx> body)
 Group("norm", NormCases.Run);
 Group("rope", RopeCases.Run);
 Group("data", DataCases.Run);
+Group("argmax", ArgmaxCases.Run);
 Group("invariance", Invariance.Run);
 Group("gemm", GemmCases.Run);
 Group("attention", AttentionCases.Run);
