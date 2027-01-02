@@ -59,6 +59,13 @@ internal static class StructuredChat
                 else
                 {
                     contract = new JsonContract(format);
+                    if (contract.SchemaIssue is { } issue)
+                    {
+                        await ErrorAsync(context, 400, "invalid_request", "Invalid or unsupported JSON schema.",
+                            "response_format.json_schema.schema", issue);
+                        return;
+                    }
+
                     body = JsonNode.Parse(document.RootElement.GetRawText())!.AsObject();
                     if (body["messages"] is not JsonArray { Count: > 0 } messages ||
                         messages[^1] is not JsonObject last || last["role"]?.GetValue<string>() != "user" ||
@@ -97,51 +104,66 @@ internal static class StructuredChat
                 return;
             }
 
-            var response = context.Response;
-            var input = request.Body;
-            var length = request.ContentLength;
-            var output = response.Body;
-            using var rewritten = new MemoryStream(Encoding.UTF8.GetBytes(body.ToJsonString()));
-            using var captured = new MemoryStream();
-            try
-            {
-                request.Body = rewritten;
-                request.ContentLength = rewritten.Length;
-                response.Body = captured;
-                await next(context);
-            }
-            finally
-            {
-                response.Body = output;
-                request.Body = input;
-                request.ContentLength = length;
-            }
+            await GenerateAsync(context, next, body, contract, stream, usage);
+        }
+    }
 
+    private static async Task GenerateAsync(HttpContext context, RequestDelegate next, JsonObject body,
+        JsonContract contract, bool stream, bool usage)
+    {
+        var response = context.Response;
+        var ct = context.RequestAborted;
+        JsonObject? previous = null;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            using var captured = new MemoryStream();
+            await CaptureAsync(context, next, body, captured);
             ct.ThrowIfCancellationRequested();
             captured.Position = 0;
             if (response.StatusCode != 200)
             {
-                await captured.CopyToAsync(output, ct);
+                await captured.CopyToAsync(response.Body, ct);
                 return;
             }
 
-            response.ContentLength = null;
             var reply = JsonNode.Parse(captured)!.AsObject();
             var choice = reply["choices"]![0]!;
             var message = choice["message"]!.AsObject();
+            int attempts = previous is null ? 1 : 2;
             if (choice["finish_reason"]?.GetValue<string>() != "stop")
             {
                 await ErrorAsync(context, 422, "incomplete_output",
-                    "Structured output did not finish. Check the context and generation budgets.", "max_tokens");
+                    "Structured output did not finish. Check the context and generation budgets.", "max_tokens", attempts: attempts);
                 return;
             }
 
-            if (message["tool_calls"] != null || message["content"]?.GetValue<string>() is not { } content ||
-                contract.Validate(content) is not { } json)
+            JsonIssue? failure = null;
+            bool textOnly = message["tool_calls"] is null && message["content"] is not null;
+            string? json = textOnly ? contract.Validate(message["content"]!.GetValue<string>(), out failure) : null;
+            if (json is null)
             {
+                if (previous is null && textOnly && contract.Strict && reply["usage"] is JsonObject first &&
+                    PrepareRetry(body, first, contract, failure))
+                {
+                    previous = first;
+                    continue;
+                }
+
                 await ErrorAsync(context, 422, "invalid_output",
-                    "The complete answer did not match the requested JSON format.", "response_format");
+                    "The complete answer did not match the requested JSON format.", "response_format", failure, attempts);
                 return;
+            }
+
+            if (previous is not null)
+            {
+                var current = reply["usage"]!.AsObject();
+                foreach (string key in new[] { "prompt_tokens", "completion_tokens", "total_tokens" })
+                {
+                    current[key] = checked(current[key]!.GetValue<int>() + previous[key]!.GetValue<int>());
+                }
+
+                current["validation_retries"] = 1;
             }
 
             message["content"] = json;
@@ -171,13 +193,70 @@ internal static class StructuredChat
             }
 
             await response.WriteAsync("data: [DONE]\n\n", ct);
+            return;
+        }
+    }
+
+    // A strict schema with an explicit budget can spend unused completion tokens
+    // on one new answer. Never put rejected text, generated keys or reasoning back
+    // into the prompt. Leave space for the reminder in the shared context.
+    private static bool PrepareRetry(JsonObject body, JsonObject usage, JsonContract contract, JsonIssue? issue)
+    {
+        string key = body["max_tokens"] is null ? "max_completion_tokens" : "max_tokens";
+        if (body[key] is not JsonValue budget || !budget.TryGetValue<int>(out int limit) ||
+            usage["completion_tokens"] is not JsonValue used || !used.TryGetValue<int>(out int count) ||
+            usage["prompt_tokens"] is not JsonValue input || !input.TryGetValue<int>(out int prompt) ||
+            usage["total_tokens"] is null || count <= 0 || count >= limit || prompt <= 0 ||
+            issue is not { } reason || reason.Rule == "complexity")
+        {
+            return false;
+        }
+
+        int left = Math.Min(limit - count, (Qwen4Assets.Blocks * Qwen4Assets.BlockSize) - prompt - 128);
+        if (left < 16)
+        {
+            return false;
+        }
+
+        const string Reminder = "Return only the JSON value that matches the schema. Preserve exact values when copying. " +
+            "Escape literal backslashes, double quotes and newlines in JSON strings.";
+        var last = body["messages"]!.AsArray()[^1]!;
+        string text = last["content"]!.GetValue<string>();
+        string guidance = reason.Rule == "json" ? Reminder : Reminder + " Check the " + reason.Rule + " constraint.";
+        last["content"] = text.Insert(text.Length - contract.Instruction.Length, guidance + "\n");
+        body[key] = left;
+        return true;
+    }
+
+    private static async Task CaptureAsync(HttpContext context, RequestDelegate next, JsonObject body, MemoryStream captured)
+    {
+        var request = context.Request;
+        var response = context.Response;
+        var input = request.Body;
+        var length = request.ContentLength;
+        var output = response.Body;
+        using var rewritten = new MemoryStream(Encoding.UTF8.GetBytes(body.ToJsonString()));
+        try
+        {
+            request.Body = rewritten;
+            request.ContentLength = rewritten.Length;
+            response.Body = captured;
+            await next(context);
+        }
+        finally
+        {
+            response.Body = output;
+            request.Body = input;
+            request.ContentLength = length;
+            response.ContentLength = null;
         }
     }
 
     private static Task EventAsync(HttpResponse response, JsonObject chunk, CancellationToken ct) =>
         response.WriteAsync("data: " + chunk.ToJsonString() + "\n\n", ct);
 
-    private static Task ErrorAsync(HttpContext context, int status, string code, string message, string? param)
+    private static Task ErrorAsync(HttpContext context, int status, string code, string message, string? param,
+        JsonIssue? issue = null, int attempts = 0)
     {
         context.Response.StatusCode = status;
         context.Response.ContentType = "application/json";
@@ -186,6 +265,18 @@ internal static class StructuredChat
             ["message"] = message, ["code"] = code, ["param"] = param,
             ["type"] = status == 400 ? "invalid_request_error" : "invalid_output_error",
         };
+
+        if (issue is { } problem)
+        {
+            error[status == 400 ? "schema_path" : "output_path"] = problem.Path;
+            error["keyword"] = problem.Rule;
+        }
+
+        if (attempts > 0)
+        {
+            error["attempts"] = attempts;
+        }
+
         return context.Response.WriteAsync(new JsonObject { ["error"] = error }.ToJsonString(), context.RequestAborted);
     }
 }
