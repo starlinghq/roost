@@ -34,9 +34,11 @@ internal static unsafe class GatingCases
         Norm(lib, r, stream, "norm/qwen35 300 tokens in place", 300 * VHeads, VDim, DType.BF16, DType.F32, true, 13);
         Norm(lib, r, stream, "norm/f32 activations, bf16 weight, dim 100", 33, 100, DType.F32, DType.BF16, false, 14);
         Norm(lib, r, stream, "norm/f32 dim 3000 (row wider than a block)", 9, 3000, DType.F32, DType.F32, true, 15);
-        Norm(lib, r, stream, "norm/one row in place on gate", 1, VDim, DType.BF16, DType.F32, true, 16, useGate: true);
-        Norm(lib, r, stream, "norm/partial block in place on input", 7, VDim, DType.BF16, DType.F32, true, 17);
-        Norm(lib, r, stream, "norm/bf16 weight at dim 128", 5, VDim, DType.BF16, DType.BF16, false, 18);
+        Norm(lib, r, stream, "norm/below row threshold", 127, VDim, DType.BF16, DType.F32, false, 19);
+        Norm(lib, r, stream, "norm/at row threshold", 128, VDim, DType.BF16, DType.F32, false, 20);
+        Norm(lib, r, stream, "norm/partial block in place on gate", 129, VDim, DType.BF16, DType.F32, true, 16, useGate: true);
+        Norm(lib, r, stream, "norm/partial block in place on input", 131, VDim, DType.BF16, DType.F32, true, 17);
+        Norm(lib, r, stream, "norm/bf16 weight at dim 128", 128, VDim, DType.BF16, DType.BF16, false, 18);
 
         // Qwen3.5 attention output gate: rows = tokens, dim = 8 heads * 256.
         Mul(lib, r, stream, "sigmoid-mul/qwen35 prefill 37 tokens", 37, AttnDim, DType.BF16, false, 21);

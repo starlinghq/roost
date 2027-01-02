@@ -250,7 +250,8 @@ extern "C" RoostStatus roost_gated_rms_norm_run(RoostContext* ctx, const void* p
     return Fail(ROOST_STATUS_INVALID_ARGUMENT, "GatedRmsNorm: output may alias input or gate only from the same address");
   }
 #if ROOST_SM == 86
-  if (p.dim == 128 && act == ROOST_DTYPE_BF16 && p.weight.dtype == ROOST_DTYPE_F32) {
+  // At small row counts the original block per row exposes more parallelism, including the 16-row decode.
+  if (p.rows >= 128 && p.dim == 128 && act == ROOST_DTYPE_BF16 && p.weight.dtype == ROOST_DTYPE_F32) {
     constexpr uint32_t kWarps = 4;
     GatedRmsNorm128<<<roost_hybrid::CeilDiv(p.rows, kWarps), kWarps * 32, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const __nv_bfloat16*>(p.input.address), static_cast<const __nv_bfloat16*>(p.gate.address),
