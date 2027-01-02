@@ -55,7 +55,7 @@ __device__ inline void ht4_wmma_tile(Ht4Params p) {
     unsigned pitch = Gate ? 16 : 8;
     unsigned within = wave + (Gate && band>=4 ? 8 : 0);
     const unsigned* packed = p.packed + Index(e)*p.n*(p.k/8)
-        + Index(row)*pitch*(p.bands ? 1 : tiles)*32 + within*32 + lane;
+        + Index(row)*pitch*(p.bands ? 1 : tiles)*32 + within*32 + packed_lane(lane);
     const float* input = p.rotated + Index(Gate ? rid/8 : rid)*p.k;
     Acc8 out = {};
     for (unsigned t=blockIdx.y; t<tiles; t+=p.splits) {

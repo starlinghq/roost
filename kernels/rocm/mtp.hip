@@ -130,7 +130,7 @@ extern "C" __global__ void head_decode(Step p) {
         unsigned row = lane + r*32;
         unsigned i = base + (row/16)*32 + row%16 + (k%16)/8*16;
         auto w = reinterpret_cast<const unsigned*>(p.a);
-        Index cur = (Index(w[i%32==0 ? i+31 : i-1])<<32) | w[i];
+        Index cur = (Index(w[packed_lane(i%32==0 ? i+31 : i-1)])<<32) | w[packed_lane(i)];
         a[r] = pk16(unsigned(cur>>(28-4*(k%8))));
     }
     hadamard(a);

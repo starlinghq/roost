@@ -191,24 +191,7 @@ internal static class Ht4Tests
                 throw new InvalidDataException($"Unexpected tile order for {name}.");
             }
 
-            if (matrix.InterleavedBands)
-            {
-                // Invert the device order and compare every tile with its original
-                // bytes. Numerical checks below still use the file's serial decoder.
-                var original = file.Read(name + ".weight");
-                byte[] device = new byte[original.Length];
-                gpu.Download<byte>(matrix.Packed, device);
-                int bands = matrix.N / 128, inputTiles = matrix.K / 16;
-                for (int i = 0; i < device.Length / 1024; ++i)
-                {
-                    int local = i % (bands * inputTiles);
-                    int offset = (i - local + ((local % bands) * inputTiles) + (local / bands)) * 1024;
-                    if (!device.AsSpan(i * 1024, 1024).SequenceEqual(original.AsSpan(offset, 1024)))
-                    {
-                        throw new InvalidDataException($"Changed tile {i} in {name}.");
-                    }
-                }
-            }
+            CheckPackedWords(gpu, file, name, matrix);
 
             if (tiles)
             {
@@ -239,6 +222,31 @@ internal static class Ht4Tests
                 if (Qwen4.Chunk >= 128)
                 {
                     RunMatrix(gpu, file, table, name, matrix, 128);
+                }
+            }
+        }
+    }
+
+    private static void CheckPackedWords(HipSession gpu, HgnFile file, string name, Ht4Matrix matrix)
+    {
+        // Undo both the band permutation and word pairing. Check all
+        // words, including both halves of each routed gate/up tile.
+        var original = file.Read(name + ".weight");
+        byte[] device = new byte[original.Length];
+        gpu.Download<byte>(matrix.Packed, device);
+        var source = MemoryMarshal.Cast<byte, uint>(original);
+        var words = MemoryMarshal.Cast<byte, uint>(device);
+        int bands = matrix.N / 128, tiles = matrix.K / 16;
+        for (int i = 0; i < words.Length / 256; ++i)
+        {
+            int local = i % (bands * tiles);
+            int offset = matrix.InterleavedBands ? (i - local) + ((local % bands) * tiles) + (local / bands) : i;
+            for (int j = 0; j < 256; ++j)
+            {
+                int index = (j & ~31) + ((j % 32) / 2) + ((j % 2) * 16);
+                if (words[(i * 256) + j] != source[(offset * 256) + index])
+                {
+                    throw new InvalidDataException($"Changed tile {i} word {j} in {name}.");
                 }
             }
         }

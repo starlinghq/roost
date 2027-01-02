@@ -11,7 +11,7 @@ internal sealed unsafe partial class HipSession
     private readonly nint _deltaInputs, _deltaRotate;
     private readonly nint _htIn, _htScatter, _mixRotate;
     private readonly nint[] _htJoint;
-    private readonly nint _htDot;
+    private readonly nint _htDot, _pairWeights;
     private readonly nint _htGrouped, _htVerifyGroup;
     private readonly nint _htWmma, _htGateGrid, _htDownGrid, _htGateBoth, _finishExperts;
     private readonly nint _htOut;
@@ -58,7 +58,9 @@ internal sealed unsafe partial class HipSession
         bool interleave = !gateUp;
         byte[] source = file.Read(weight);
         var packed = interleave ? InterleaveBands(source, n, k, experts) : source;
-        return new Ht4Matrix(PutBytes(packed), PutBytes(file.Read(left)), PutBytes(file.Read(right)),
+        var gpu = PutBytes(packed);
+        Enqueue(_pairWeights, (uint)packed.Length / 1024, 1, gpu.Address);
+        return new Ht4Matrix(gpu, PutBytes(file.Read(left)), PutBytes(file.Read(right)),
             k, n, experts, gateUp, interleave);
     }
 
@@ -185,7 +187,7 @@ internal sealed unsafe partial class HipSession
         Enqueue(_htGateGrid, 8, 8, new ExpertGrid
         {
             P = p, Gate = sharedGate.Packed.Address, Up = sharedUp.Packed.Address, Shared = shared.Address,
-        }, planes);
+        }, planes, block: 128);
         Enqueue(_htGateBoth, (uint)(rows * 4 + ((rows + 1) / 2)), 1, new ExpertActivation
         {
             P = p, DownLeft = sharedDown.Left.Address, GateRight = sharedGate.Right.Address,
@@ -201,7 +203,7 @@ internal sealed unsafe partial class HipSession
         Enqueue(_htDownGrid, 16, 4, new ExpertGrid
         {
             P = p, Gate = sharedDown.Packed.Address, Shared = shared.Address,
-        }, planes);
+        }, planes, block: 128);
         Enqueue(_finishExperts, 16, (uint)rows, new Qwen4.Step
         {
             A = partial.Address, B = weights.Address, C = partial.Address + (rows * 8 * 8192 * sizeof(float)),
@@ -329,15 +331,15 @@ internal sealed unsafe partial class HipSession
         }
         else if (count == 1 && rows is 2 or 3 or 5 or 6 or 7)
         {
-            Enqueue(rows switch { 2 => _htDense2, 3 => _htDense3, 5 => _htDense5, 6 => _htDense6, _ => _htDense7 }, (uint)n / 128, (uint)splits, p);
+            Enqueue(rows switch { 2 => _htDense2, 3 => _htDense3, 5 => _htDense5, 6 => _htDense6, _ => _htDense7 }, (uint)n / 128, (uint)splits, p, block: 128);
         }
         else if (count == 1 && rows >= 8 && rows % 4 != 0)
         {
-            Enqueue(_htPrompt, (uint)n / 128, (uint)splits, p, (uint)(rows + 3) / 4);
+            Enqueue(_htPrompt, (uint)n / 128, (uint)splits, p, (uint)(rows + 3) / 4, block: 128);
         }
         else if (count == 1 && rows % 4 == 0)
         {
-            Enqueue(_htDense4, (uint)n / 128, (uint)splits, p, (uint)rows / 4);
+            Enqueue(_htDense4, (uint)n / 128, (uint)splits, p, (uint)rows / 4, block: 128);
         }
         else
         {
@@ -408,7 +410,7 @@ internal sealed unsafe partial class HipSession
         {
             A = normalized.Address, B = gate.Address, C = input.Address, D = a.Left.Address, E = rotated.Address,
         });
-        Enqueue(_htJoint[rows - 2], (uint)n / 128, 8, packet);
+        Enqueue(_htJoint[rows - 2], (uint)n / 128, 8, packet, block: 128);
         Enqueue(_htScatter, (uint)(n + 1023L) / 1024, (uint)rows, packet);
     }
 }
