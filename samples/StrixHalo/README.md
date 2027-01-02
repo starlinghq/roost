@@ -25,6 +25,41 @@ The sample uses Roost's process isolation, C2 transport, host sampler and server
 
 On Radeon 8060S the arithmetic example returned 42 with separate reasoning, and a one-word geography prompt returned Rome. Longer reasoning can exhaust the total budget. Generated answers and timing can change across builds.
 
+## JSON for coding clients
+
+On `POST /v1/chat/completions`, request `"response_format":{"type":"json_object"}` for one object. Choose `json_schema` when the caller depends on field names, types or a top-level array. End the conversation with a user message containing text. For example, try this request against the running server.
+
+```bash
+curl -sS http://127.0.0.1:18742/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model":"qwen4-35b-a3b-abliterated",
+  "messages":[{"role":"user","content":"Compute 23 + 19. Return the integer in a field named sum."}],
+  "temperature":0, "max_tokens":128,
+  "response_format":{"type":"json_schema","json_schema":{
+    "name":"arithmetic","strict":true,
+    "schema":{"type":"object","properties":{"sum":{"type":"integer"}},"required":["sum"],"additionalProperties":false}
+  }}
+}'
+```
+
+Check the HTTP status first. On success, parse `choices[0].message.content` as JSON. The host gives the model the schema, checks the complete answer and removes at most one enclosing plain or JSON Markdown fence. It preserves keys, values and separate reasoning. It rejects duplicate keys, surrounding prose, incomplete replies and schema violations. This validation runs after decoding. It cannot verify facts or prove that generated code works. Check returned values against the input and run tests on code in an isolated environment.
+
+| Status | Meaning |
+| --- | --- |
+| 400 | Invalid request or unsupported schema. Check the message, stream options and schema keywords. |
+| 422 `incomplete_output` | Generation ended early. Reduce context or allow more output, especially with thinking enabled. |
+| 422 `invalid_output` | The reply failed validation. Simplify the task or clarify the requested structure. |
+
+The Strix sample accepts a named schema of up to 16,384 characters with at most 12 levels below the root. Give each node one `type`. Supported types are object (properties, required, boolean additionalProperties), array (items, minItems, maxItems), string, integer (signed 64-bit literal), number (finite double range), boolean and null. Scalar enum lists of up to 128 values and title and description annotations are supported. Other keywords, including references and patterns, are rejected. Validation applies regardless of the optional strict flag. The schema and format reminder count toward the context budget.
+
+With `stream:true`, structured requests wait for validation, then return one complete message delta, a finish delta, optional usage and `[DONE]`. Token counts cover the raw generation. Time from first to last chunk cannot measure decode speed in this mode. Plain chat continues to stream incrementally. A final standalone instruction such as “No Markdown.” adds a short reminder to the template. Only explicit JSON modes enforce an output format.
+
+Run the CPU checks without a model from the repository root.
+
+```bash
+dotnet restore samples/StrixHalo/Checks --locked-mode
+dotnet run --project samples/StrixHalo/Checks -c Release --no-restore
+```
+
 ## Optional prompt tiles
 
 Set `ROOST_STRIX_WMMA=1` for both host and worker before launch to try wave32 matrix instructions on gfx1151. This increases the prompt chunk limit to 512. Chunks with at least 16 positions use FP16 operands and FP32 accumulation for HT4 and the Q8 channel mixers. The worker groups top-eight routes by expert on the GPU and scatters each result to its original token and selection slot. The injection rows retain full precision. The last tile masks absent rows. Smaller chunks and token generation use the ordinary kernels.
