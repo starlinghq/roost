@@ -119,7 +119,15 @@ def main():
         else:
             raise AssertionError(f"Accepted invalid {part['type']}")
 
+    def echo(code):
+        question = f"Return the following integer unchanged. Respond with only the digits. {code}"
+        answer = ask(question)
+        if answer != code:
+            raise AssertionError(f"Expected {code}, got {answer!r}")
+
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        # Overlap unrelated prompts of unequal lengths, then reuse the slots for images.
+        list(pool.map(echo, ["314", "923817", "1562", "82037"]))
         list(pool.map(read, ["427", "417", "427", "417"]))
 
     log = "".join(f"module_{i}: passed 24, failed {int(i in (9, 74, 89, 116))}.\n" for i in range(145))

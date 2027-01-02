@@ -6,7 +6,7 @@
         "type": "Direct",
         "requested": "[0.7.0-preview.3, 0.7.0-preview.3]",
         "resolved": "0.7.0-preview.3",
-        "contentHash": "gzQvybEXUIq0tMjxsED7QKBJvtRNqw7IGAscZLfGHu3+EmDYwfHb2dX9mrC/bZVb2YH0/qPP7GjnqyoI444w0w==",
+        "contentHash": "etjmKmMX4jwZCr1eff5hFhII5mW2KVZbRQ9Y7ad5P7FaKQ0+zTW9wC+QubvuZmctbTg9BTjtYqNLL9rTDyBjgQ==",
         "dependencies": {
           "Starlings.Quantization": "[0.7.0-preview.3]",
           "Starlings.Weights": "[0.7.0-preview.3]"
@@ -16,7 +16,7 @@
         "type": "Direct",
         "requested": "[0.7.0-preview.3, 0.7.0-preview.3]",
         "resolved": "0.7.0-preview.3",
-        "contentHash": "RkHrKuvLtioi5HX2twVddWUtxSnBhJMcmnJTnSiuj65OkfKQMP6mcUbt0K18yZa3qZCz2oeza4eSmnGCxN5ovA==",
+        "contentHash": "ENrh1qmMkx5++LcUeFWEKmuDwwYFkiaOr6FpOxxAuocLcbvfTZU6nXUFbtJeKb3XpSt07HF/91qXmSWQ0x0R5w==",
         "dependencies": {
           "Starlings.Quantization": "[0.7.0-preview.3]",
           "Starlings.Weights": "[0.7.0-preview.3]"
@@ -30,12 +30,12 @@
       "Starlings.Quantization": {
         "type": "Transitive",
         "resolved": "0.7.0-preview.3",
-        "contentHash": "mdb70ArbF3QPmwJwvq1vAX7lwnBRXDtOmZB7GZBX6NMha4ATwjFu9zbfNXYyv16meccuhrgZ1HOCPO3fuv9Gzw=="
+        "contentHash": "mEqESCwBeZ6S3v1gnxldFWcyLN4xmjFiYdfOb8EUoxgF2FXczubm7lZIoHiUU2dJjimZN2pp7evI878QTAtbbw=="
       },
       "Starlings.Weights": {
         "type": "Transitive",
         "resolved": "0.7.0-preview.3",
-        "contentHash": "t9GQsRz0N/h717kQ3eMBau2GN3z/9Mjis84fPFFoYWMdQ2PBgf1R0CS6EfnNAMjNzN3/HQ8Tn+TtThpGSm6niA=="
+        "contentHash": "Ws7P+xtTpXcqFTDz/VG6PwPJ5EJt4aDpEru13S43TeocWwEd/OQ4f4jUOyVVhKYeDgJN+qOdzjRFjOlarhKEWA=="
       },
       "Tomlyn": {
         "type": "Transitive",

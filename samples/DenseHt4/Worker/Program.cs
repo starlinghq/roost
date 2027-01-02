@@ -116,6 +116,7 @@ internal sealed partial class DenseExecutor(Settings settings) : IStepExecutor
         Span<int> ids = stackalloc int[slots.Length];
         bool fast = Gemma4Unified.IsGemma(settings.Bundle.Profile.Family);
         bool decode = slots.Length > 1;
+        bool pack = slots.Length > 1;
         for (int i = 0; i < slots.Length; i++)
         {
             var s = step.Sequences[i];
@@ -165,6 +166,8 @@ internal sealed partial class DenseExecutor(Settings settings) : IStepExecutor
             fast &= greedy && slot.Items.Count == 0 && slot.Current == null &&
                 !tokens.ContainsAny(GemmaMedia.ImageToken, GemmaMedia.VideoToken, GemmaMedia.AudioToken);
             decode &= tokens.Length == 1;
+            // Keep the tiled single-request attention path for longer histories.
+            pack &= s.KvLength <= 128;
             ids[i] = tokens[0];
         }
 
@@ -175,6 +178,22 @@ internal sealed partial class DenseExecutor(Settings settings) : IStepExecutor
             {
                 _amd?.DecodeGreedy(slots, ids, picks);
                 _nvidia?.DecodeGreedy(slots, ids, picks);
+            }
+            else if (pack)
+            {
+                Span<int> lengths = stackalloc int[slots.Length];
+                Span<int> packed = stackalloc int[Settings.StepTokens];
+                int count = 0;
+                for (int i = 0; i < slots.Length; i++)
+                {
+                    var s = step.Sequences[i];
+                    lengths[i] = s.TokenCount;
+                    step.TokenIds.AsSpan(s.TokenStart, s.TokenCount).CopyTo(packed[count..]);
+                    count += s.TokenCount;
+                }
+
+                _amd?.PrefillGreedy(slots, lengths, packed[..count], picks);
+                _nvidia?.PrefillGreedy(slots, lengths, packed[..count], picks);
             }
             else
             {
