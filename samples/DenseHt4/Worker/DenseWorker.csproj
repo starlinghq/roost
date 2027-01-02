@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsPackable>false</IsPackable>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../src/Starlings.Roost.Worker/Starlings.Roost.Worker.csproj" />
+    <PackageReference Include="Starlings.Runtime.Cuda" Version="[0.7.0-preview.2]" />
+    <PackageReference Include="Starlings.Runtime.Rocm" Version="[0.7.0-preview.2]" />
+    <Compile Include="../Settings.cs" Link="Settings.cs" />
+  </ItemGroup>
+</Project>
