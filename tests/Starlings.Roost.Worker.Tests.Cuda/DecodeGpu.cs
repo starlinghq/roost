@@ -407,6 +407,17 @@ internal static unsafe class DecodeGpu
             return 1;
         }
 
+        const string Projection = "gemm-decode-cuda";
+        bool expectProjection = worker.Sm == 86 && worker.Library.Kernels.Any(static k => k.Op == OpId.Gemm && k.VariantId == Projection)
+            && reference.Prompts.Any(static p => p.Tokens.Length > 1);
+        bool projection = worker.Session.ChosenVariants.Any(static v => v.Variant == Projection);
+        bool prefill = worker.Session.ChosenVariants.Any(static v => v.Variant == "gemm-cublaslt");
+        Console.WriteLine($"decode projection={projection}, expected={expectProjection}, cuBLASLt prefill={prefill}");
+        if (projection != expectProjection || !prefill)
+        {
+            return 1;
+        }
+
         long launches = worker.Session.Launches.GetValueOrDefault(OpId.Argmax);
         Console.WriteLine($"id-only replay: {checkedIds} tokens matched host argmax, device variant present={device}, Argmax launches={launches}");
         return launches == (device ? checkedIds : 0) ? 0 : 1;
