@@ -57,6 +57,8 @@ internal static unsafe class AttentionCases
         Prefill(c, "non-causal-32-of-200", [new(32, 200)], 16, TensorLayout.PagedNhd, false);
         Prefill(c, "partial-last-page", [new(33, 33), new(5, 21)], 16, TensorLayout.PagedNhd, true);
         Rejections(c);
+        LongCausalOrder(c, new Seq(4097, 4097), 16, TensorLayout.PagedNhd);
+        LongCausalOrder(c, new Seq(4128, 4273), 32, TensorLayout.PagedHnd);
     }
 
     private static void Decode(Ctx c, string label, int[] kvLens, int ps, TensorLayout layout, bool determinism = false)
@@ -229,6 +231,38 @@ internal static unsafe class AttentionCases
             using var again = Ctx.Fetch(o);
             c.Check($"PagedAttention {label}: second run bit-identical", Compare.BytesEqual(got, again));
         }
+    }
+
+    // Compare the same shuffled pages alone and as the first sequence of a batch. Both
+    // calls have enough tiles to avoid splitting KV. Only the single request changes order.
+    private static void LongCausalOrder(Ctx c, Seq first, int pageSize, TensorLayout layout)
+    {
+        const string variant = "paged-attention-flashinfer-fa2";
+        using Batch x = Make(c, [first, new Seq(17, 47)], pageSize, layout);
+        using var output = new Buf(DType.BF16, (long)x.Tokens * QHeads * HeadDim);
+        using var lse = new Buf(DType.F32, (long)x.Tokens * QHeads);
+        Upload(x);
+        var p = Params(x, output, AttentionMode.Prefill, causal: true);
+        p.Lse = lse.DevSpan;
+        using var batch = c.Lib.MakeWorkspace(variant, ref p);
+        c.Lib.PlanWith(variant, ref p, batch, c.Stream);
+        c.Lib.RunWith(variant, ref p, batch, c.Stream);
+        using var expected = Ctx.Fetch(output);
+        using var expectedLse = Ctx.Fetch(lse);
+
+        p.Batch = 1;
+        p.Tokens = (uint)first.QLen;
+        output.FillDevice(0xFF);
+        lse.FillDevice(0xFF);
+        using var single = c.Lib.MakeWorkspace(variant, ref p);
+        c.Lib.PlanWith(variant, ref p, single, c.Stream);
+        c.Lib.RunWith(variant, ref p, single, c.Stream);
+        output.Down();
+        lse.Down();
+        int rows = first.QLen * QHeads;
+        string label = $"PagedAttention causal q={first.QLen} kv={first.KvLen} {layout} alone vs batched";
+        c.Check(label + " output bit-identical", expected.As<ushort>()[..(rows * HeadDim)].SequenceEqual(output.As<ushort>()[..(rows * HeadDim)]));
+        c.Check(label + " LSE bit-identical", expectedLse.As<int>()[..rows].SequenceEqual(lse.As<int>()[..rows]));
     }
 
     private static void Rejections(Ctx c)
