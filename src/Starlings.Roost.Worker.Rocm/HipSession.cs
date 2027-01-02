@@ -44,6 +44,7 @@ internal sealed unsafe partial class HipSession : IDisposable
             _mixRotate = Lookup("mix_rotate");
             _htJoint = [Lookup("ht4_joint2"), Lookup("ht4_joint3"), Lookup("ht4_joint4"), Lookup("ht4_joint5"), Lookup("ht4_joint6"), Lookup("ht4_joint7")];
             _htScatter = Lookup("ht4_scatter");
+            _pairWeights = Lookup("pair_weights");
             _htDot = Lookup("ht4_dot");
             _htGrouped = Lookup("ht4_grouped");
             _htVerifyGroup = Lookup("ht4_verify_group");
@@ -190,10 +191,10 @@ internal sealed unsafe partial class HipSession : IDisposable
         Check(Synchronize(_stream));
     }
 
-    internal void Enqueue<T>(nint function, uint gridX, uint gridY, T args, uint gridZ = 1) where T : unmanaged
+    internal void Enqueue<T>(nint function, uint gridX, uint gridY, T args, uint gridZ = 1, uint block = 256) where T : unmanaged
     {
         void* parameter = &args;
-        Check(Launch(function, gridX, gridY, gridZ, 256, 1, 1, 0, _stream, &parameter, null));
+        Check(Launch(function, gridX, gridY, gridZ, block, 1, 1, 0, _stream, &parameter, null));
     }
 
     public void Dispose()

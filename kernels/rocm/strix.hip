@@ -100,6 +100,18 @@ extern "C" __global__ void lora_expand(LoraParams p) {
 
 // HGN1 HT4, codec 0x1308. Each band of 128 output channels comprises eight
 // 16-row tiles per input tile. The two transforms are normalized H128.
+// Store both words belonging to a row together. Serial and WMMA
+// readers map their logical word number back to this device layout.
+__device__ inline unsigned packed_lane(unsigned i) {
+    return (i & ~31u) + (i & 15)*2 + ((i >> 4) & 1);
+}
+
+extern "C" __global__ void pair_weights(unsigned* words) {
+    unsigned i = blockDim.x*blockIdx.x + threadIdx.x;
+    unsigned lane = i & 31;
+    words[i] = __shfl(words[i], lane/2 + (lane%2)*16, 32);
+}
+
 struct Ht4Params {
     const float* input;
     const unsigned* packed;
@@ -189,7 +201,7 @@ __device__ inline void ht4_part(Ht4Params p) {
     const unsigned pitch = Gate ? 16 : 8;
     const unsigned within = wave + (Gate && band >= 4 ? 8 : 0);
     const unsigned* weights = p.packed + Index(expert)*p.n*(p.k / 8)
-                            + Index(row)*pitch*(p.bands ? 1 : tiles)*32 + within*32 + lane;
+                            + Index(row)*pitch*(p.bands ? 1 : tiles)*32 + within*32 + packed_lane(lane);
     const float* input = p.rotated + (Gate ? Index(blockIdx.z/p.active)*p.k : Index(blockIdx.z)*p.k) + (lane >= 16 ? 8 : 0);
     float acc0 = 0, acc1 = 0;
     unsigned iters = (tiles + p.splits-1 - blockIdx.y) / p.splits;
@@ -227,74 +239,78 @@ extern "C" __global__ void ht4_dot(Ht4Params p) {
     else ht4_part<false>(p);
 }
 
-// Consecutive verification rows reuse each packed word and its eight decoded
-// trellis weights. Keep the two original per-row accumulation chains.
-template<unsigned Rows, bool Joined = false, bool Tail = false>
-__device__ inline void dense_window(Ht4Params p, unsigned first = 0) {
-    unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-    unsigned tiles = p.k / 16, row = blockIdx.z * Rows;
-    const unsigned* band = p.packed + Index(blockIdx.x-first)*(p.bands ? 1 : tiles)*256 + wave*32 + lane;
-    const float* input = p.rotated + Index(row)*p.k + (lane >= 16 ? 8 : 0);
-    float lo[Rows] = {}, hi[Rows] = {};
-    // Joined projections always divide 128 K tiles among eight splits.
-    // Count the generic tail explicitly so a pair of reads can be issued
-    // without assuming that every split has the same number of tiles.
-    unsigned step = Joined ? 8 : p.splits;
-    unsigned iters = Joined ? 16 : (tiles + step-1-blockIdx.y)/step;
-    #pragma unroll 2
-    for (unsigned k = 0; k < iters; ++k) {
+// Each of 128 threads owns a complete output row. Both halves of a
+// 16-column input tile now share one load. At lane zero the predecessor
+// comes from the opposite half of the same circular trellis. Preserve
+// the four FMA chains and the serial order of the final three additions.
+using WordPair = unsigned __attribute__((ext_vector_type(2)));
+
+template<unsigned Rows>
+__device__ inline void pair_dot(Ht4Params p, const unsigned* band, unsigned stride,
+                                unsigned step, unsigned iters, const unsigned (&input)[Rows],
+                                const unsigned (&output)[Rows]) {
+    unsigned lane = threadIdx.x & 15;
+    float even[2][Rows] = {}, odd[2][Rows] = {};
+    #pragma unroll 1
+    for (unsigned k=0; k<iters; ++k) {
         unsigned t = blockIdx.y + k*step;
-        // With one bundle all rows reuse the decoded word in registers.
-        // Leave the cache available for activations and reductions.
-        const unsigned* src = band + t*(p.bands ? p.bands : 1)*256;
-        unsigned word = gridDim.z == 1 ? __builtin_nontemporal_load(src) : *src;
-        unsigned previous = __shfl(word, (lane + 31) & 31, 32);
-        Index stream = (Index(previous) << 32) | word;
+        auto src = reinterpret_cast<const WordPair*>(band + t*stride);
+        auto v = __builtin_nontemporal_load(src);
         #pragma unroll
-        for (unsigned u = 0; u < 8; u += 4) {
-            float a = pk16(unsigned(stream >> (28 - 4*u)));
-            float b = pk16(unsigned(stream >> (24 - 4*u)));
-            float c = pk16(unsigned(stream >> (20 - 4*u)));
-            float d = pk16(unsigned(stream >> (16 - 4*u)));
+        for (unsigned h=0; h<2; ++h) {
+            unsigned word = v[h];
+            unsigned previous = __shfl(lane == 15 ? v[1-h] : word, (lane+15)&15, 16);
+            Index stream = (Index(previous)<<32) | word;
             #pragma unroll
-            for (unsigned r = 0; r < Rows; ++r) {
-                unsigned pos = Tail && row+r >= p.rows ? p.rows-row-1 : r;
-                F4 x;
-                if constexpr (Rows >= 4) {
-                    // Both addresses are uniform across the wave. For wider
-                    // windows this takes pressure off vector memory loads.
-                    const float* bcast = p.rotated + Index(row+pos)*p.k + t*16 + u;
-                    F4 low = read4(bcast);
-                    F4 high = read4(bcast + 8);
-                    x = lane < 16 ? low : high;
-                } else {
-                    x = read4(input + pos*p.k + t*16 + u);
+            for (unsigned u=0; u<8; u+=4) {
+                float a = pk16(unsigned(stream >> (28-4*u)));
+                float b = pk16(unsigned(stream >> (24-4*u)));
+                float c = pk16(unsigned(stream >> (20-4*u)));
+                float d = pk16(unsigned(stream >> (16-4*u)));
+                #pragma unroll
+                for (unsigned r=0; r<Rows; ++r) {
+                    F4 x = read4(p.rotated + input[r] + 16*t + h*8 + u);
+                    even[h][r] = fmaf(a, x[0], even[h][r]);
+                    odd[h][r] = fmaf(b, x[1], odd[h][r]);
+                    even[h][r] = fmaf(c, x[2], even[h][r]);
+                    odd[h][r] = fmaf(d, x[3], odd[h][r]);
                 }
-                lo[r] = fmaf(a, x[0], lo[r]);
-                hi[r] = fmaf(b, x[1], hi[r]);
-                lo[r] = fmaf(c, x[2], lo[r]);
-                hi[r] = fmaf(d, x[3], hi[r]);
             }
         }
     }
     #pragma unroll
-    for (unsigned r = 0; r < Rows; ++r) {
-        float dot = lo[r] + hi[r];
-        dot += __shfl_xor(dot, 16, 32);
-        if (lane < 16 && (!Tail || row+r < p.rows)) {
-            Index offset = (Index(row+r)*p.splits + blockIdx.y)*p.n;
-            p.partial[offset + blockIdx.x*128 + wave*16 + lane] = dot;
-        }
+    for (unsigned r=0; r<Rows; ++r) {
+        if (output[r] == ~0u) continue;
+        Index off = (Index(output[r])*p.splits + blockIdx.y)*p.n;
+        p.partial[off + blockIdx.x*128 + threadIdx.x] =
+            (even[0][r]+odd[0][r]) + (even[1][r]+odd[1][r]);
     }
 }
 
-extern "C" __global__ void ht4_dense2(Ht4Params p) { dense_window<2>(p); }
-extern "C" __global__ void ht4_dense3(Ht4Params p) { dense_window<3>(p); }
-extern "C" __global__ void ht4_dense4(Ht4Params p) { dense_window<4>(p); }
-extern "C" __global__ void ht4_dense5(Ht4Params p) { dense_window<5>(p); }
-extern "C" __global__ void ht4_dense6(Ht4Params p) { dense_window<6>(p); }
-extern "C" __global__ void ht4_dense7(Ht4Params p) { dense_window<7>(p); }
-extern "C" __global__ void ht4_prompt(Ht4Params p) { dense_window<4,false,true>(p); }
+template<unsigned Rows, bool Joined = false, bool Tail = false>
+__device__ inline void pair_window(Ht4Params p, unsigned first = 0) {
+    unsigned tiles = p.k/16;
+    const unsigned* band = p.packed + Index(blockIdx.x-first)*(p.bands ? 1 : tiles)*256 + threadIdx.x*2;
+    unsigned step = Joined ? 8 : p.splits;
+    unsigned iters = Joined ? 16 : (tiles + step-1-blockIdx.y)/step;
+    unsigned input[Rows], output[Rows];
+    #pragma unroll
+    for (unsigned r=0; r<Rows; ++r) {
+        unsigned row = blockIdx.z*Rows+r;
+        bool pad = Tail && row >= p.rows;
+        input[r] = (pad ? p.rows-1 : row)*p.k;
+        output[r] = pad ? ~0u : row;
+    }
+    pair_dot(p, band, (p.bands ? p.bands : 1)*256, step, iters, input, output);
+}
+
+extern "C" __global__ void ht4_dense2(Ht4Params p) { pair_window<2>(p); }
+extern "C" __global__ void ht4_dense3(Ht4Params p) { pair_window<3>(p); }
+extern "C" __global__ void ht4_dense4(Ht4Params p) { pair_window<4>(p); }
+extern "C" __global__ void ht4_dense5(Ht4Params p) { pair_window<5>(p); }
+extern "C" __global__ void ht4_dense6(Ht4Params p) { pair_window<6>(p); }
+extern "C" __global__ void ht4_dense7(Ht4Params p) { pair_window<7>(p); }
+extern "C" __global__ void ht4_prompt(Ht4Params p) { pair_window<4,false,true>(p); }
 
 // Reuse a packed expert tile for matching routes across a four-token window.
 // The wide planner emits up to four one-based route IDs instead of a
@@ -311,6 +327,26 @@ __device__ inline unsigned bundle_size(Ht4Params p, unsigned mask) {
     return mask < 256 ? 1 : mask < 65536 ? 2 : 4;
 }
 
+template<bool Gate, unsigned Rows>
+__device__ inline bool route_rows(Ht4Params p, unsigned mask, unsigned route,
+                                  unsigned (&ids)[Rows], unsigned (&input)[Rows]) {
+    #pragma unroll
+    for (unsigned r=0; r<Rows; ++r) {
+        if (p.rows >= 8 && p.rows <= 128) {
+            ids[r] = r && r < bundle_size(p,mask) ? (mask >> (10*r-8)) & 1023 : route;
+        } else if (wide_plan(p)) {
+            ids[r] = mask ? (mask & 255)-1 : route;
+            mask >>= 8;
+        } else {
+            ids[r] = mask ? (route & ~31u) + __builtin_ctz(mask) : route;
+            mask &= mask-1;
+        }
+        if (ids[r] >= p.rows*8) return false;
+        input[r] = (Gate ? ids[r]/8 : ids[r])*p.k;
+    }
+    return true;
+}
+
 template<bool Gate, unsigned Rows, bool Fixed = false>
 __device__ inline void ht4_group(Ht4Params p, unsigned mask, unsigned route = blockIdx.z) {
     unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
@@ -325,30 +361,19 @@ __device__ inline void ht4_group(Ht4Params p, unsigned mask, unsigned route = bl
     unsigned pitch = Gate ? 16 : 8;
     unsigned within = wave + (Gate && band >= 4 ? 8 : 0);
     const unsigned* w = p.packed + Index(expert)*p.n*(p.k / 8)
-        + Index(Gate ? band%4 : band)*pitch*tiles*32 + within*32 + lane;
+        + Index(Gate ? band%4 : band)*pitch*tiles*32 + within*32 + packed_lane(lane);
     // The down matrix is interleaved within each expert. The paired
     // gate/up projection still uses two halves of the original tile.
     if constexpr (!Gate) {
         if (p.bands) {
-            w = p.packed + Index(expert)*p.n*(p.k / 8) + band*256 + threadIdx.x;
+            w = p.packed + Index(expert)*p.n*(p.k / 8) + band*256 + packed_lane(threadIdx.x);
             pitch = p.n / 16;
         }
     }
     unsigned ids[Rows], input[Rows];
+    if (!route_rows<Gate>(p, mask, route, ids, input)) return;
     #pragma unroll
-    for (unsigned r=0; r<Rows; ++r) {
-        if (p.rows >= 8 && p.rows <= 128) {
-            ids[r] = r && r < bundle_size(p,mask) ? (mask >> (10*r-8)) & 1023 : route;
-        } else if (wide_plan(p)) {
-            ids[r] = mask ? (mask & 255)-1 : route;
-            mask >>= 8;
-        } else {
-            ids[r] = mask ? (route & ~31u) + __builtin_ctz(mask) : route;
-            mask &= mask-1;
-        }
-        if (ids[r] >= p.rows*8) return;
-        input[r] = (Gate ? ids[r]/8 : ids[r])*p.k + (lane >= 16 ? 8 : 0);
-    }
+    for (unsigned r=0; r<Rows; ++r) input[r] += (lane >= 16 ? 8 : 0);
     float lo[Rows] = {}, hi[Rows] = {};
     // The full verifier geometry gives a compile-time trip count. Keep the
     // generic tail when a split does not divide the number of tiles.
@@ -465,7 +490,7 @@ __device__ inline void ht4_join(Joint j) {
     j.p.bands = s.n/128;
     j.p.k = 2048;
     j.p.splits = 8;
-    dense_window<Rows,true>(j.p, s.first/128);
+    pair_window<Rows,true>(j.p, s.first/128);
 }
 
 extern "C" __global__ void ht4_joint2(Joint j) { ht4_join<2>(j); }
@@ -504,6 +529,25 @@ struct ExpertGrid {
 };
 static_assert(sizeof(ExpertGrid) == 128);
 
+template<bool Gate, unsigned Rows>
+__device__ inline void pair_group(Ht4Params p, unsigned mask, unsigned route) {
+    unsigned expert = unsigned(p.experts[route]);
+    if (expert >= p.count) return;
+    unsigned ids[Rows], input[Rows];
+    if (!route_rows<Gate>(p, mask, route, ids, input)) return;
+    #pragma unroll
+    for (unsigned r=1; r<Rows; ++r) {
+        if (ids[r] == route) ids[r] = ~0u;
+    }
+
+    // Gate and up share each 512-word tile. Down has sixteen
+    // interleaved bands of 256 words each within one expert.
+    const unsigned* band = p.packed + expert*(Gate ? 262144 : 131072) + threadIdx.x*2;
+    if constexpr (Gate) band += (blockIdx.x%4)*65536 + (blockIdx.x>=4 ? 256 : 0);
+    else band += blockIdx.x*256;
+    pair_dot(p, band, Gate ? 512 : 4096, Gate ? 8 : 4, Gate ? 16 : 8, input, ids);
+}
+
 template<bool Gate>
 __device__ inline void stack_experts(ExpertGrid grid) {
     auto p = grid.p;
@@ -512,7 +556,12 @@ __device__ inline void stack_experts(ExpertGrid grid) {
     if (blockIdx.z >= shared) {
         unsigned route = blockIdx.z - shared;
         unsigned mask = p.groups[route];
-        if (mask) verifier_group<Gate>(p,mask,route);
+        if (mask) {
+            unsigned n = bundle_size(p,mask);
+            if (n == 1) pair_group<Gate,1>(p,mask,route);
+            else if (n == 2) pair_group<Gate,2>(p,mask,route);
+            else pair_group<Gate,4>(p,mask,route);
+        }
         return;
     }
     p.packed = Gate && blockIdx.x >= 4 ? grid.up : grid.gate;
@@ -522,7 +571,7 @@ __device__ inline void stack_experts(ExpertGrid grid) {
     p.k = Gate ? 2048 : 512;
     p.n = Gate ? 1024 : 2048;
     p.splits = Gate ? 8 : 4;
-    dense_window<4,false,true>(p,Gate && blockIdx.x >= 4 ? 4 : 0);
+    pair_window<4,false,true>(p,Gate && blockIdx.x >= 4 ? 4 : 0);
 }
 extern "C" __global__ void ht4_gate_grid(ExpertGrid g) { stack_experts<true>(g); }
 extern "C" __global__ void ht4_down_grid(ExpertGrid g) { stack_experts<false>(g); }

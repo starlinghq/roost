@@ -33,9 +33,11 @@ The hardware HT4 suite checks router tie order and normalized weights. The verif
 
 ## Device layout for dense matrices
 
-After checking each tensor the loader reorders intact 1,024-byte blocks of 128 outputs by 16 inputs. It changes the outer indices from [output band, input tile] to [input tile, output band]. Neighboring verification workgroups can then read consecutive blocks. Only one copy of each tensor stays on the GPU. The scalar, windowed, grouped dense and prompt WMMA paths agree on this order. Expert matrices and the vocabulary head keep the file layout so that a draft shortlist remains a contiguous prefix.
+After checking a tensor the loader reorders 1,024-byte blocks of 128 outputs by 16 inputs from [output band, input tile] to [input tile, output band]. It interleaves routed down projections within each expert. The vocabulary projection also uses this order. A draft prefix visits the first bands for each input tile and advances by the full physical band count. The routed gate/up stack retains the original block order.
 
-The hardware harness reads the reordered buffers back and compares every block of each tested dense matrix with its original bytes. The independent serial reference continues to read the unmodified checkpoint.
+Within each 32-word trellis tile the loader pairs words 0 and 16, 1 and 17, through 15 and 31. This in-place permutation applies to every HT4 matrix. A verification workgroup uses 128 threads to read 128 pairs. Each thread accumulates the two halves independently, maintaining the serial projection's rounding order. Serial, grouped and WMMA readers map the original word numbers to the same paired layout.
+
+The hardware harness inverts both permutations and compares every word of each tested matrix with its original bytes. The independent serial reference reads the unmodified checkpoint.
 
 ## Verification experts
 
