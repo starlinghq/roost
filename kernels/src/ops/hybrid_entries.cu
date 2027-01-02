@@ -65,6 +65,18 @@ const RoostOpEntry kHybridEntries[] = {
         /* workspace */ roost_gdn_recurrent_workspace,
         /* reserved0 */ 0,
     },
+    {
+        /* op */ ROOST_OP_GATED_DELTA_RULE,
+        /* flags */ kStateFlags,
+        /* variant_id */ "gated-delta-rule-recurrent-cuda",
+        /* params_struct_size */ static_cast<uint32_t>(sizeof(RoostGatedDeltaRuleParams)),
+        /* params_abi_minor */ ROOST_ABI_MINOR,
+        /* constraints */ GdnConstraints(),
+        /* run */ roost_gdn_cuda_run,
+        /* plan */ nullptr,
+        /* workspace */ roost_gdn_cuda_workspace,
+        /* reserved0 */ 0,
+    },
 #endif
     {
         /* op */ ROOST_OP_CAUSAL_CONV1D,

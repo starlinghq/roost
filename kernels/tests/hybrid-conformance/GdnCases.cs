@@ -28,7 +28,7 @@ internal static unsafe class GdnCases
     {
         var chunk = lib.Find("gated-delta-rule-chunk-aot");
         var recurrent = lib.Find("gated-delta-rule-recurrent-aot");
-        r.Check(chunk is not null && recurrent is not null, "gdn/registered", "both GatedDeltaRule variants are in the table");
+        r.Check(chunk is not null && recurrent is not null, "gdn/registered", "both AOT GatedDeltaRule variants are in the table");
         if (chunk is null || recurrent is null)
         {
             return;
@@ -41,6 +41,19 @@ internal static unsafe class GdnCases
 
         var c = chunk.Value;
         var x = recurrent.Value;
+        var native = lib.Find("gated-delta-rule-recurrent-cuda");
+        r.Check(native is not null, "gdn/cuda/registered", "native recurrent kernel is in the table");
+        if (native is { } cuda)
+        {
+            r.Check(cuda.ParamsStructSize == x.ParamsStructSize && cuda.Flags == x.Flags, "gdn/cuda/abi", "same params and flags as recurrent AOT");
+            CompareRecurrent(lib, r, stream, x, cuda, [4097], strided: true, init: true, scale: 0);
+            CompareRecurrent(lib, r, stream, x, cuda, [3, 4, 0, 5, 64, 513], strided: false, init: false, scale: 0.125f);
+            Case(lib, r, stream, cuda, "cuda/packed, strided, strong decay", [17, 0, 64, 1], strided: true, init: true, decay: 2.5, seed: 35);
+            NegativeSlot(lib, r, stream, cuda, "cuda");
+            BatchInvariance(lib, r, stream, cuda, "cuda");
+            DecodeViews(lib, r, stream, cuda);
+        }
+
         Case(lib, r, stream, c, "chunk/packed [300,77,1500,64,1] initial state, strided views", [300, 77, 1500, 64, 1], strided: true, init: true, decay: 0.2, seed: 11);
         Case(lib, r, stream, c, "chunk/packed [300,77,1500] no initial state, strided views", [300, 77, 1500], strided: true, init: false, decay: 0.2, seed: 12);
         Case(lib, r, stream, c, "chunk/one sequence 1000 contiguous views, initial state", [1000], strided: false, init: true, decay: 0.2, seed: 13);
@@ -71,10 +84,38 @@ internal static unsafe class GdnCases
         }
 
         var x = recurrent.Value;
+        if (lib.Find("gated-delta-rule-recurrent-cuda") is { } cuda)
+        {
+            CompareRecurrent(lib, r, stream, x, cuda, [1, 0, 65, 256], strided: true, init: true, scale: 0);
+        }
+
         DecodeViews(lib, r, stream, x);
         Case(lib, r, stream, x, "recurrent/decode 4 x 1 token, strided views, initial state", [1, 1, 1, 1], strided: true, init: true, decay: 0.2, seed: 21);
         Case(lib, r, stream, x, "recurrent/packed [5,1,1], contiguous views", [5, 1, 1], strided: false, init: true, decay: 0.2, seed: 22);
         Case(lib, r, stream, x, "recurrent/32 sequences x 1 token (serving-size decode batch)", Enumerable.Repeat(1, 32).ToArray(), strided: true, init: true, decay: 0.2, seed: 26);
+    }
+
+    // A small state error can change later greedy outputs even when the current BF16 output rounds identically.
+    private static void CompareRecurrent(Library lib, Report r, nint stream, OpEntry aot, OpEntry cuda, int[] lens, bool strided, bool init, float scale)
+    {
+        using var d = Make(lens, strided, 0.2, 73, 11);
+        foreach (var b in new[] { d.Fused, d.Q, d.K, d.V, d.G, d.Beta, d.Slots, d.Cu })
+        {
+            b?.ToDevice();
+        }
+
+        var p = GpuParams(d, init);
+        p.Scale = scale;
+        d.Pool.ToDevice();
+        Execute(lib, aot, p, stream);
+        var expected = d.Output.FromDevice();
+        var state = d.Pool.FromDevice();
+        d.Pool.ToDevice();
+        Cuda.Fill(d.Output.Device, 0xFF, d.Output.Bytes);
+        Execute(lib, cuda, p, stream);
+        bool outputs = d.Output.FromDevice().AsSpan().SequenceEqual(expected);
+        bool states = d.Pool.FromDevice().AsSpan().SequenceEqual(state);
+        r.Check(outputs && states, $"gdn/cuda-vs-aot/{d.Tokens}", $"bitwise output={outputs}, all state slots={states}");
     }
 
     // One row of the fused projection is dense despite its stride. Force staging with an unaligned
@@ -122,7 +163,7 @@ internal static unsafe class GdnCases
     private static void NegativeSlot(Library lib, Report r, nint stream, in OpEntry e, string label)
     {
         const int PoolSlots = 9;
-        int[] lens = label == "chunk" ? [100, 70] : [1, 1];
+        int[] lens = label is "chunk" or "cuda" ? [100, 70] : [1, 1];
         using var neg = Make(lens, true, 0.2, 51, PoolSlots, [-1, 3]);
         using var zero = Make(lens, true, 0.2, 51, PoolSlots, [-1, 3]);
         var poolBefore = neg.Pool.HostBytes();
@@ -433,7 +474,7 @@ internal static unsafe class GdnCases
     private static void BatchInvariance(Library lib, Report r, nint stream, in OpEntry e, string label)
     {
         const int PoolSlots = 9;
-        int[] lens = label == "chunk" ? [333, 200, 129] : [1, 1, 1];
+        int[] lens = label is "chunk" or "cuda" ? [333, 200, 129] : [1, 1, 1];
         using var many = Make(lens, true, 0.2, 31, PoolSlots, [4, 7, 2]);
         // The same first sequence, alone: copy its rows, g, beta and state.
         int n0 = lens[0];

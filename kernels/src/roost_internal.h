@@ -76,5 +76,7 @@ extern "C" RoostStatus roost_gdn_chunk_plan(RoostContext* ctx, const void* param
 extern "C" RoostStatus roost_gdn_chunk_run(RoostContext* ctx, const void* params, const RoostWorkspace* ws, void* stream);
 extern "C" RoostStatus roost_gdn_recurrent_workspace(RoostContext* ctx, const void* params, RoostWorkspaceSizes* sizes);
 extern "C" RoostStatus roost_gdn_recurrent_run(RoostContext* ctx, const void* params, const RoostWorkspace* ws, void* stream);
+extern "C" RoostStatus roost_gdn_cuda_workspace(RoostContext* ctx, const void* params, RoostWorkspaceSizes* sizes);
+extern "C" RoostStatus roost_gdn_cuda_run(RoostContext* ctx, const void* params, const RoostWorkspace* ws, void* stream);
 
 #endif  // ROOST_INTERNAL_H_
