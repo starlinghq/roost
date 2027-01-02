@@ -46,6 +46,8 @@ internal static class StructuredChat
 
             JsonObject? body;
             JsonContract? contract;
+            string? feedbackModel = null;
+            MaskDirectory.Ticket? parent = null;
             bool stream = false, usage = false;
             try
             {
@@ -89,6 +91,47 @@ internal static class StructuredChat
                     body.Remove("response_format");
                     body.Remove("stream_options");
                     body["stream"] = false;
+                    if (body.Remove("roost_feedback", out var feedback) && feedback?.GetValueKind() != JsonValueKind.False)
+                    {
+                        string key = body["max_tokens"] is null ? "max_completion_tokens" : "max_tokens";
+                        if (masks?.CountTokens is null || stream || body["stop"] is not null ||
+                            body["model"]?.GetValue<string>() is not { Length: > 0 } model ||
+                            body[key] is not JsonValue budget || !budget.TryGetValue<int>(out int limit) || limit < 1 ||
+                            feedback?.GetValueKind() is not (JsonValueKind.True or JsonValueKind.String))
+                        {
+                            await ErrorAsync(context, 400, "invalid_request",
+                                "Feedback requires masks, a model, a token limit and non-streaming JSON without stop strings.", "roost_feedback");
+                            return;
+                        }
+
+                        feedbackModel = model;
+                        if (feedback.GetValueKind() == JsonValueKind.String)
+                        {
+                            if (messages.Count != 1 || string.IsNullOrWhiteSpace(prompt))
+                            {
+                                await ErrorAsync(context, 400, "invalid_request", "Send only the new user feedback.", "messages");
+                                return;
+                            }
+
+                            parent = masks.Claim(feedback.GetValue<string>(), model);
+                            if (parent is null)
+                            {
+                                await ExpiredAsync(context);
+                                return;
+                            }
+
+                            bool thinking = body["chat_template_kwargs"]?["enable_thinking"]?.GetValue<bool>() ?? false;
+                            int extra = masks.CountTokens(MaskDirectory.Suffix(last["content"]!.GetValue<string>(), thinking));
+                            int room = (Qwen4Assets.Blocks * Qwen4Assets.BlockSize) - parent.Prefix - extra;
+                            if (room < 1)
+                            {
+                                await ErrorAsync(context, 400, "prompt_too_long", "Feedback exceeds the remaining context.", "messages");
+                                return;
+                            }
+
+                            body[key] = Math.Min(limit, room);
+                        }
+                    }
                 }
             }
             catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException)
@@ -104,12 +147,12 @@ internal static class StructuredChat
                 return;
             }
 
-            await GenerateAsync(context, next, body, contract, stream, usage, masks);
+            await GenerateAsync(context, next, body, contract, stream, usage, masks, feedbackModel, parent);
         }
     }
 
     private static async Task GenerateAsync(HttpContext context, RequestDelegate next, JsonObject body,
-        JsonContract contract, bool stream, bool usage, MaskDirectory? masks)
+        JsonContract contract, bool stream, bool usage, MaskDirectory? masks, string? feedbackModel, MaskDirectory.Ticket? parent)
     {
         var response = context.Response;
         var ct = context.RequestAborted;
@@ -118,12 +161,18 @@ internal static class StructuredChat
         {
             ct.ThrowIfCancellationRequested();
             using var captured = new MemoryStream();
-            using var registration = masks?.Begin(contract.Schema);
+            using var registration = masks?.Begin(contract.Schema, parent);
             await CaptureAsync(context, next, body, captured);
             ct.ThrowIfCancellationRequested();
             captured.Position = 0;
             if (response.StatusCode != 200)
             {
+                if (parent is not null && registration?.Status == Qwen4Assets.StaleFeedback)
+                {
+                    await ExpiredAsync(context);
+                    return;
+                }
+
                 await captured.CopyToAsync(response.Body, ct);
                 return;
             }
@@ -156,7 +205,7 @@ internal static class StructuredChat
             string? json = textOnly ? contract.Validate(message["content"]!.GetValue<string>(), out failure) : null;
             if (json is null)
             {
-                if (previous is null && textOnly && contract.Strict && reply["usage"] is JsonObject first &&
+                if (parent is null && previous is null && textOnly && contract.Strict && reply["usage"] is JsonObject first &&
                     PrepareRetry(body, first, contract, failure))
                 {
                     previous = first;
@@ -166,6 +215,22 @@ internal static class StructuredChat
                 await ErrorAsync(context, 422, "invalid_output",
                     "The complete answer did not match the requested JSON format.", "response_format", failure, attempts);
                 return;
+            }
+
+            if (feedbackModel is not null && reply["usage"] is JsonObject tokens)
+            {
+                int total = tokens["total_tokens"]!.GetValue<int>();
+                if (parent is not null)
+                {
+                    tokens["prompt_tokens"] = tokens["prompt_tokens"]!.GetValue<int>() + parent.Prefix;
+                    tokens["total_tokens"] = total + parent.Prefix;
+                    tokens["prompt_tokens_details"] = new JsonObject { ["cached_tokens"] = parent.Prefix };
+                }
+                else
+                {
+                    // Usage includes the stop. Only the successful attempt is resident.
+                    reply["roost_feedback"] = registration!.Offer(feedbackModel, total - 1);
+                }
             }
 
             if (previous is not null)
@@ -265,6 +330,9 @@ internal static class StructuredChat
         }
     }
 
+    private static Task ExpiredAsync(HttpContext context) => ErrorAsync(context, 409, "feedback_expired",
+        "The previous answer is no longer available. Resubmit the full conversation.", "roost_feedback");
+
     private static Task EventAsync(HttpResponse response, JsonObject chunk, CancellationToken ct) =>
         response.WriteAsync("data: " + chunk.ToJsonString() + "\n\n", ct);
 
@@ -276,7 +344,7 @@ internal static class StructuredChat
         var error = new JsonObject
         {
             ["message"] = message, ["code"] = code, ["param"] = param,
-            ["type"] = status == 400 ? "invalid_request_error" : "invalid_output_error",
+            ["type"] = status is 400 or 409 ? "invalid_request_error" : "invalid_output_error",
         };
 
         if (issue is { } problem)

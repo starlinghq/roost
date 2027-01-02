@@ -72,6 +72,7 @@ if (OperatingSystem.IsLinux())
     masks.Register(125);
     Require(!Directory.EnumerateFiles(masks.Root).Any());
     Console.WriteLine("PASS concurrent Strix grammar registrations and cleanup");
+    await FeedbackChecks.RunAsync();
 }
 
 static void Require(bool condition)

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Text.Json.Nodes;
 using Microsoft.Win32.SafeHandles;
 using Starlings.Roost.Native;
@@ -33,6 +34,10 @@ internal sealed class Qwen4Grammar : IDisposable
     }
 
     internal bool Registered => _matcher is not null;
+    internal bool Ended { get; private set; }
+    internal (ulong Handle, int Prefix)? Parent { get; private set; }
+
+    internal void RejectFeedback() => RandomAccess.Write(_registration!, [Qwen4Assets.StaleFeedback], 0);
 
     internal void Reset(ulong handle)
     {
@@ -54,15 +59,26 @@ internal sealed class Qwen4Grammar : IDisposable
         }
 
         long size = RandomAccess.GetLength(_registration) - 1;
-        if (size is < 0 or > 65536)
+        if (size is < 0 or > 65536 + Qwen4Assets.FeedbackBytes)
         {
             throw new InvalidDataException("Invalid Strix grammar registration.");
         }
 
-        var bytes = new byte[size];
+        Span<byte> bytes = new byte[size];
         if (RandomAccess.Read(_registration, bytes, 1) != size)
         {
             throw new InvalidDataException("Incomplete Strix grammar registration.");
+        }
+
+        if (bytes.Length >= Qwen4Assets.FeedbackBytes && bytes[0] == Qwen4Assets.FeedbackMarker)
+        {
+            Parent = (BinaryPrimitives.ReadUInt64LittleEndian(bytes[1..]), BinaryPrimitives.ReadInt32LittleEndian(bytes[9..]));
+            bytes = bytes[Qwen4Assets.FeedbackBytes..];
+        }
+
+        if (bytes.Length > 65536)
+        {
+            throw new InvalidDataException("Oversized Strix grammar.");
         }
 
         // The host still checks the complete result in all three modes.
@@ -184,6 +200,7 @@ internal sealed class Qwen4Grammar : IDisposable
             throw new GrammarException("The selected target token did not satisfy the grammar.");
         }
 
+        Ended = token is 248046 or 248044;
         if (_registration is not null)
         {
             try
@@ -204,6 +221,8 @@ internal sealed class Qwen4Grammar : IDisposable
 
     private void Clear()
     {
+        Parent = null;
+        Ended = false;
         _registration?.Dispose();
         _registration = null;
         _matcher?.Dispose();

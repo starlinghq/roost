@@ -21,7 +21,7 @@ curl -fsS http://127.0.0.1:18742/v1/chat/completions -H 'Content-Type: applicati
   -d '{"model":"qwen4-35b-a3b-abliterated","messages":[{"role":"user","content":"What is 23 + 19? Answer with the number only."}],"temperature":0,"max_tokens":128,"chat_template_kwargs":{"enable_thinking":true}}'
 ```
 
-The sample uses Roost's process isolation, C2 transport, host sampler and server. One sequence fits at a time with a 16,384-token total budget. Prompt chunks have at most 32 tokens by default. Requests must start at position zero and continue with the same handle. Text chat uses off or low reasoning. No vision, tools or prefix reuse. The endpoint has no authentication. Keep it on loopback behind an authenticated gateway. This profile is for testing.
+The sample uses Roost's process isolation, C2 transport, host sampler and server. One sequence fits at a time with a 16,384-token total budget. Prompt chunks have at most 32 tokens by default. Each submission starts at logical position zero. Text chat uses off or low reasoning. No vision, tools or general prefix cache. The endpoint has no authentication. Keep it on loopback behind an authenticated gateway. This profile is for testing.
 
 On Radeon 8060S the arithmetic example returned 42 with separate reasoning, and a one-word geography prompt returned Rome. Longer reasoning can exhaust the total budget. Generated answers and timing can change across builds.
 
@@ -73,9 +73,55 @@ The `X-Roost-Constraint` response header reports which mask the worker applied. 
 | `partial` | The host checks `uniqueItems` on the complete array. The engine compiles the remaining constraints. |
 | `json` | Object syntax for `json_object`, or JSON syntax if the native compiler cannot represent a validated schema. |
 
-This integration is specific to the Strix host and its custom worker. They must share a writable Linux `/dev/shm`. The host creates a private directory and registers only the schema under the sequence handle before submitting the request. The worker acknowledges the first constrained target draw. The host unlinks the registration after each attempt, including cancellations, and withholds unconfirmed answers. Request text cannot register a grammar. This leaves the shared step format unchanged.
+This integration is specific to the Strix host and its custom worker. They must share a writable Linux `/dev/shm`. The host creates a private directory and registers the schema and any feedback metadata under the sequence handle before submitting the request. The worker acknowledges the first constrained target draw. The host unlinks the registration after each attempt, including cancellations, and withholds unconfirmed answers. Request text cannot register a grammar. This leaves the shared step format unchanged.
 
 The [ROCm test executable](../../tests/Starlings.Roost.Worker.Rocm.Tests.Rocm) accepts `--grammar "$MODEL_DIRECTORY"` for CPU mask checks when the native library is beside the test executable. Run `--masked-top` through the GPU lease on a free gfx1151 device to compare the HIP reduction with CPU selection.
+
+### One cached correction
+
+Experimental on the Strix host with token masks enabled. By default the server returns no ticket and starts fresh on the next request. To let a client check an answer and request **one** correction, include `"roost_feedback": true` in a non-streaming JSON request with an explicit model and output limit. Omit custom stop strings. Keep thinking enabled from the first request if reasoning matters. Turning it on only for the correction can yield an empty thinking block.
+
+The client owns the check. For example, given a function `post(body)` that raises on HTTP errors and returns the decoded response, this client checks the result against a local calculation.
+
+```python
+import json
+
+options = dict(
+    model="qwen4-35b-a3b-abliterated",
+    temperature=0,
+    max_tokens=1024,
+    chat_template_kwargs={"enable_thinking": True},
+    response_format={
+        "type": "json_schema",
+        "json_schema": {
+            "name": "discount",
+            "schema": {
+                "type": "object",
+                "properties": {"total": {"type": "integer"}},
+                "required": ["total"],
+                "additionalProperties": False,
+            },
+        },
+    },
+)
+question = "Apply 12% off 12500 cents. Return integer cents in total."
+reply = post(dict(options, messages=[{"role": "user", "content": question}], roost_feedback=True))
+expected = 12500 * 88 // 100
+for attempt in range(2):
+    answer = json.loads(reply["choices"][0]["message"]["content"])
+    if type(answer.get("total")) is int and answer["total"] == expected:
+        break
+    if attempt or not reply.get("roost_feedback"):
+        raise ValueError("Unverified total")
+    feedback = "The total failed the discount check. Keep 88% of the original cents and return the full object."
+    reply = post(
+        dict(options, messages=[{"role": "user", "content": feedback}], roost_feedback=reply["roost_feedback"])
+    )
+```
+
+Send only the new user message and repeat the model, response format and generation options. The worker keeps the accepted attention and recurrent state, including prior reasoning. It processes the end of the last turn, new feedback and format instructions with a fresh grammar. The correction gets a separate output budget capped by the remaining 16,384-token context. Its usage includes the cached prefix in `prompt_tokens` and reports that count in `prompt_tokens_details.cached_tokens`. The first request retains the normal strict format retry. The correction has one attempt and returns no new ticket.
+
+Treat the ticket as a secret granting access to the prior conversation. Keep it out of logs. Only one answer can be resident. The ticket expires after 60 seconds, on use, on another submission or on restart. A busy server can return a null ticket. An unavailable ticket returns HTTP 409 `feedback_expired`. The caller decides whether to resubmit the full conversation. Roost reserves no slot, runs no tests and calls no external verifier.
 
 ### Supported schema subset
 
@@ -147,7 +193,7 @@ Run the hardware test project's `--peft` command for CPU-only checks of loader c
 
 Set `ROOST_STRIX_MTP=1` in the environment of both host and child to use the pinned `qwen4-35b-a3b-drafter-v2.hgn` sidecar in MODEL_DIRECTORY. The worker checks its SHA-256 before use. The default greedy mode uses up to six proposals and stops extending a window when the most recent calibrated acceptance estimate falls below 0.75. By default, sampling, penalties and logprobs take the ordinary path. Unpenalized greedy token selection can run on device with or without the sidecar.
 
-The worker scores the current input and successive guesses together with the target model. It emits only target tokens, stopping verification at the first mismatch. A short queue can be consumed only by the same sequence at the expected position with its last emitted token. A new sequence resets the queue, n-gram history, recurrent state selection and attention range. There is still one token per C2 result. The host can stop or cancel without publishing a speculative suffix.
+The worker scores the current input and successive guesses together with the target model. It emits only target tokens, stopping verification at the first mismatch. A short queue can be consumed only by the same sequence at the expected position with its last emitted token. A fresh conversation resets the queue, n-gram history, recurrent state selection and attention range. An explicit feedback turn requires an empty queue and continues the resident history. There is still one token per C2 result. The host can stop or cancel without publishing a speculative suffix.
 
 For a hardware regression, replace `--generate "$MODEL" "$TABLE"` in the [text harness](../../src/Starlings.Roost.Worker.Rocm/QWEN4.md) with `--mtp "$MODEL" "$TABLE" "$DRAFTER"`. The optional integer `width` per line ranges from 1 (serial) to 10. The default width is 7 or 10 depending on the selected draft mode. Compare all output IDs, including prompts with early EOS and small final windows. Standard greedy verification uses the greedy calibration table from the draft checkpoint.
 
