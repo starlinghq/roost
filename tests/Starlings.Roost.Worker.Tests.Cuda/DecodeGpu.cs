@@ -60,10 +60,20 @@ internal static unsafe class DecodeGpu
         Console.WriteLine($"OpenDevice: {reject}; device id {Convert.ToHexStringLower(uuid)}");
         if (reject != Starlings.Roost.Transport.HandshakeReject.None)
         {
+            Console.Error.WriteLine(executor.DeviceOpenError);
             return 3;
         }
 
         var worker = executor.Worker!;
+        var device = worker.DeviceInfo;
+        Console.WriteLine($"CUDA device {device.Ordinal} ({device.Name ?? "unknown GPU"}), SM {device.Sm}, runtime {device.RuntimeVersion}, driver API {device.DriverApiVersion}");
+        if (device.Ordinal != 0 || device.Sm != worker.Library.Sm || device.RuntimeVersion.Major != manifest.CudaMajor ||
+            device.DriverApiVersion.Major < manifest.CudaMajor)
+        {
+            Console.Error.WriteLine("CUDA device, runtime or library mismatch");
+            return 3;
+        }
+
         var clock = Stopwatch.StartNew();
         reject = executor.LoadWeights();
         Console.WriteLine($"LoadWeights: {reject}, {clock.Elapsed.TotalSeconds:F1} s; sha256 {worker.Weights?.Verification.Sha256}");
@@ -80,7 +90,7 @@ internal static unsafe class DecodeGpu
             Console.WriteLine($"  {purpose}: {bytes / 1048576.0:F1} MiB");
         }
 
-        string libraryPath = KernelLibraryNames.Find(sm, [kernels], KernelLibraryNames.Current())!;
+        string libraryPath = worker.Library.Path;
         var dump = new Dump
         {
             Device = $"SM {sm}",
