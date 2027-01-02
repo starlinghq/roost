@@ -242,12 +242,13 @@ internal static class Ht4Tests
             {
                 var prefix = matrix with { N = 1024 };
                 RunMatrix(gpu, file, table, name, prefix, 1);
-                CheckDraftIndex(gpu, prefix);
+                CheckDraftIndex(gpu, prefix, "head_select");
+                CheckDraftIndex(gpu, matrix with { N = 2048 }, "head_select256");
             }
 
             if (matrix.Experts > 1 || name == "layers.0.linear_attn.in_proj_qkv")
             {
-                foreach (int rows in new[] { 2, 3, 4, 5, 6, 7, 8, 15, 28, 31 })
+                foreach (int rows in new[] { 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 28, 31 })
                 {
                     RunMatrix(gpu, file, table, name, matrix, rows);
                 }
@@ -286,41 +287,42 @@ internal static class Ht4Tests
     }
 
     // Exercise eight interleaved candidate groups against the packed projection.
-    private static void CheckDraftIndex(HipSession gpu, Ht4Matrix prefix)
+    private static void CheckDraftIndex(HipSession gpu, Ht4Matrix prefix, string select)
     {
-        const int Tokens = 1024, Width = 2048;
+        int tokens = prefix.N;
+        const int Width = 2048;
         var rng = new Random(87);
         float[] x = [.. Enumerable.Range(0, Width).Select(_ => rng.NextSingle() - 0.5f)];
         DeviceSpan Buffer(int n) => gpu.Allocate((ulong)n, DType.F32);
         var input = Buffer(Width);
-        var projected = Buffer(Tokens);
-        var vectors = Buffer(Tokens * Width / 2);
-        var bits = Buffer(Tokens * Width / 32);
+        var projected = Buffer(tokens);
+        var vectors = Buffer(tokens * Width / 2);
+        var bits = Buffer(tokens * Width / 32);
         var query = Buffer(Width);
         var planes = Buffer(64 * 6);
-        var scores = Buffer(Tokens);
+        var scores = Buffer(tokens);
         var selected = gpu.Allocate(8, DType.I32);
         var reranked = Buffer(8);
         gpu.Upload<float>(input, x);
         gpu.Project(prefix, input, projected, query, scores, 1);
-        gpu.Enqueue(gpu.Lookup("head_decode"), Tokens / 128, Width / 8,
+        gpu.Enqueue(gpu.Lookup("head_decode"), (uint)tokens / 128, Width / 8,
             new Qwen4.Step { A = prefix.Packed.Address, C = vectors.Address, X = Qwen4.Vocab / 128 });
-        gpu.Enqueue(gpu.Lookup("head_index"), Tokens, 1, new Qwen4.Step { A = vectors.Address, B = bits.Address });
+        gpu.Enqueue(gpu.Lookup("head_index"), (uint)tokens, 1, new Qwen4.Step { A = vectors.Address, B = bits.Address });
         gpu.Enqueue(gpu.Lookup("head_query"), 2, 1, new Qwen4.Step
         {
             A = input.Address, B = prefix.Left.Address, C = query.Address, D = planes.Address,
         });
-        gpu.Enqueue(gpu.Lookup("head_screen"), Tokens / 8, 1, new Qwen4.Step
+        gpu.Enqueue(gpu.Lookup("head_screen"), (uint)tokens / 8, 1, new Qwen4.Step
         {
             A = bits.Address, B = planes.Address, C = prefix.Right.Address, D = scores.Address,
         });
-        gpu.Enqueue(gpu.Lookup("head_select"), 1, 1, new Qwen4.Step { A = scores.Address, B = selected.Address, X = 8 });
+        gpu.Enqueue(gpu.Lookup(select), 1, 1, new Qwen4.Step { A = scores.Address, B = selected.Address, X = 8 });
         gpu.Enqueue(gpu.Lookup("head_rerank"), 1, 1, new Qwen4.Step
         {
-            A = vectors.Address, B = query.Address, C = prefix.Right.Address, D = selected.Address, E = reranked.Address, X = Tokens,
+            A = vectors.Address, B = query.Address, C = prefix.Right.Address, D = selected.Address, E = reranked.Address, X = tokens,
         });
 
-        float[] full = new float[Tokens], screen = new float[Tokens], compact = new float[8];
+        float[] full = new float[tokens], screen = new float[tokens], compact = new float[8];
         int[] ids = new int[8];
         gpu.Download<float>(projected, full);
         gpu.Download<float>(scores, screen);
@@ -330,7 +332,7 @@ internal static class Ht4Tests
         for (int i = 0; i < ids.Length; ++i)
         {
             int best = i;
-            for (int j = i; j < Tokens; j += 8)
+            for (int j = i; j < tokens; j += 8)
             {
                 if (screen[j] > screen[best])
                 {

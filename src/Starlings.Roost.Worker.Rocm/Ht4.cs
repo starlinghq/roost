@@ -10,13 +10,13 @@ internal sealed unsafe partial class HipSession
 {
     private readonly nint _deltaInputs, _deltaRotate;
     private readonly nint _htIn, _htScatter, _mixRotate;
-    private readonly nint[] _htJoint;
+    private readonly nint[] _htJoint, _htDense;
     private readonly nint _htDot, _pairWeights;
     private readonly nint _htGrouped, _htVerifyGroup;
     private readonly nint _htWmma, _htGateGrid, _htDownGrid, _htGateBoth, _finishExperts;
     private readonly nint _htOut;
     private readonly nint _routeScale, _bundle, _windowPlan;
-    private readonly nint _htPrompt, _htDense2, _htDense3, _htDense4, _htDense5, _htDense6, _htDense7;
+    private readonly nint _htPrompt, _promptPlan;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Ht4Params
@@ -173,7 +173,7 @@ internal sealed unsafe partial class HipSession
             E = sharedScale.Address, F = scale.Address, G = gate.Left.Address, H = rotated.Address,
             I = sharedGate.Left.Address, J = shared.Address,
         });
-        Enqueue(rows > 4 ? _windowPlan : _bundle, 1, 1,
+        Enqueue(rows >= 8 ? _promptPlan : rows > 4 ? _windowPlan : _bundle, 1, 1,
             new Qwen4.Step { A = selected.Address, B = groups.Address, T = rows });
 
         var p = new Ht4Params
@@ -329,9 +329,9 @@ internal sealed unsafe partial class HipSession
         {
             Enqueue(_htVerifyGroup, (uint)n / 128, (uint)splits, p, (uint)(active * rows));
         }
-        else if (count == 1 && rows is 2 or 3 or 5 or 6 or 7)
+        else if (count == 1 && rows is >= 2 and <= Qwen4.VerifyRows)
         {
-            Enqueue(rows switch { 2 => _htDense2, 3 => _htDense3, 5 => _htDense5, 6 => _htDense6, _ => _htDense7 }, (uint)n / 128, (uint)splits, p, block: 128);
+            Enqueue(_htDense[rows - 2], (uint)n / 128, (uint)splits, p, block: 128);
         }
         else if (count == 1 && rows >= 8 && rows % 4 != 0)
         {
@@ -339,7 +339,7 @@ internal sealed unsafe partial class HipSession
         }
         else if (count == 1 && rows % 4 == 0)
         {
-            Enqueue(_htDense4, (uint)n / 128, (uint)splits, p, (uint)rows / 4, block: 128);
+            Enqueue(_htDense[4 - 2], (uint)n / 128, (uint)splits, p, (uint)rows / 4, block: 128);
         }
         else
         {

@@ -42,7 +42,14 @@ internal sealed unsafe partial class HipSession : IDisposable
             _expand = Lookup("lora_expand");
             _htIn = Lookup("ht4_input");
             _mixRotate = Lookup("mix_rotate");
-            _htJoint = [Lookup("ht4_joint2"), Lookup("ht4_joint3"), Lookup("ht4_joint4"), Lookup("ht4_joint5"), Lookup("ht4_joint6"), Lookup("ht4_joint7")];
+            _htJoint = new nint[Qwen4.VerifyRows - 1];
+            _htDense = new nint[Qwen4.VerifyRows - 1];
+            for (int rows = 2; rows <= Qwen4.VerifyRows; ++rows)
+            {
+                _htJoint[rows - 2] = Lookup(FormattableString.Invariant($"ht4_joint{rows}"));
+                _htDense[rows - 2] = Lookup(FormattableString.Invariant($"ht4_dense{rows}"));
+            }
+
             _htScatter = Lookup("ht4_scatter");
             _pairWeights = Lookup("pair_weights");
             _htDot = Lookup("ht4_dot");
@@ -54,18 +61,13 @@ internal sealed unsafe partial class HipSession : IDisposable
             _htGateBoth = Lookup("ht4_gate_both");
             _htWmma = Lookup("ht4_wmma");
             _htPrompt = Lookup("ht4_prompt");
-            _htDense2 = Lookup("ht4_dense2");
-            _htDense3 = Lookup("ht4_dense3");
-            _htDense4 = Lookup("ht4_dense4");
-            _htDense5 = Lookup("ht4_dense5");
-            _htDense6 = Lookup("ht4_dense6");
-            _htDense7 = Lookup("ht4_dense7");
             _htOut = Lookup("ht4_output");
             _deltaInputs = Lookup("delta_inputs");
             _deltaRotate = Lookup("delta_rotate");
             _routeScale = Lookup("route_scale");
             _bundle = Lookup("bundle");
             _windowPlan = Lookup("window_plan");
+            _promptPlan = Lookup("prompt_plan");
         }
         catch
         {

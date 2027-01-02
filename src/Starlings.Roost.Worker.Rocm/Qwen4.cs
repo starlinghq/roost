@@ -16,7 +16,7 @@ internal sealed partial class Qwen4 : IDisposable
     internal static string RoutePlanner(int rows, bool tiles) => tiles ? "wmma_plan" : rows switch
     {
         >= 8 and <= PromptRows => "prompt_plan",
-        >= 5 and <= VerifyRows => "window_plan",
+        >= 5 and <= 7 => "window_plan",
         _ => "bundle",
     };
 
@@ -148,6 +148,11 @@ internal sealed partial class Qwen4 : IDisposable
 
     private void InitTable()
     {
+        if (Qwen4Assets.CompactDraft)
+        {
+            _table.MapTable();
+        }
+
         var entry = _table[Table];
         if (entry.Storage != 10 || entry.Shape is not [128, 1250028, 128])
         {

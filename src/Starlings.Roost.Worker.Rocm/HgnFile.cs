@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.IO.MemoryMappedFiles;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -14,6 +15,7 @@ internal sealed class HgnFile : IDisposable
     private const int HeaderBytes = 104;
     private const int EntryBytes = 160;
     private readonly FileStream _stream;
+    private MemoryMappedViewAccessor? _mapping;
     private readonly Dictionary<string, HgnTensor> _tensors = new(StringComparer.Ordinal);
 
     internal HgnFile(string path)
@@ -31,6 +33,18 @@ internal sealed class HgnFile : IDisposable
     }
 
     internal int Count => _tensors.Count;
+
+    // The verified, immutable n-gram file is large. Fault in only the pages
+    // we touch instead of seeking and reading sixteen short slices per token.
+    internal void MapTable()
+    {
+        if (_mapping is null)
+        {
+            using var file = MemoryMappedFile.CreateFromFile(_stream, null, 0,
+                MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: true);
+            _mapping = file.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+        }
+    }
 
     internal HgnTensor this[string name] => _tensors.TryGetValue(name, out var tensor)
         ? tensor : throw new InvalidDataException($"Missing HGN tensor {name}.");
@@ -157,6 +171,13 @@ internal sealed class HgnFile : IDisposable
             throw new ArgumentOutOfRangeException(nameof(offset));
         }
 
+        if (_mapping is not null)
+        {
+            ulong start = checked((ulong)(_mapping.PointerOffset + t.Offset + offset));
+            _mapping.SafeMemoryMappedViewHandle.ReadSpan(start, destination);
+            return;
+        }
+
         _stream.Position = t.Offset + offset;
         _stream.ReadExactly(destination);
     }
@@ -184,5 +205,9 @@ internal sealed class HgnFile : IDisposable
         return value;
     }
 
-    public void Dispose() => _stream.Dispose();
+    public void Dispose()
+    {
+        _mapping?.Dispose();
+        _stream.Dispose();
+    }
 }

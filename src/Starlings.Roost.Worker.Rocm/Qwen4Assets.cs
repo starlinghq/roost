@@ -16,9 +16,11 @@ internal static class Qwen4Assets
     internal const string ModelHash = "b1316f17e622439b1f1e004296c69e53b026055f1816e80210478f66ac39f49e";
     internal const string TableHash = "d9e6c9e3bd94bdba3be9e8e03bb2f45377a6e31ee74760b0e98b54bcdc2d6fd4";
     internal const string TokenizerHash = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e";
-    internal const int VerifyRows = 7;
+    internal const int StandardRows = 7;
+    internal const int VerifyRows = 10;
+    internal static bool CompactDraft => Environment.GetEnvironmentVariable("ROOST_STRIX_DRAFT_VOCAB") == "compact-98304";
 
-    // One dense recurrent state, plus two banks of six rank-one updates.
+    // One dense recurrent state, plus two banks of nine rank-one updates.
     internal static int DeltaFloats(bool drafting) =>
         (32 * 128 * 128) + (drafting ? 2 * (VerifyRows - 1) * 8192 : 0);
 

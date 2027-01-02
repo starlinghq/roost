@@ -122,7 +122,8 @@ internal sealed class Qwen4Executor(string directory, AdapterCatalog catalog) : 
 
                 if (pending == 0)
                 {
-                    int width = Math.Min(Qwen4.VerifyRows, Qwen4.Capacity - model.Position);
+                    int bound = greedy && model.CompactDraft ? Qwen4.VerifyRows : Qwen4Assets.StandardRows;
+                    int width = Math.Min(bound, Qwen4.Capacity - model.Position);
                     if (sequence.MaxNewTokensLeft > 0)
                     {
                         width = (int)Math.Min((uint)width, sequence.MaxNewTokensLeft);

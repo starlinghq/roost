@@ -23,7 +23,8 @@ internal static class Generate
             }
 
             clock.Restart();
-            int width = request.RootElement.TryGetProperty("width", out var w) ? w.GetInt32() : Qwen4.VerifyRows;
+            int bound = model.CompactDraft ? Qwen4.VerifyRows : Strix.Qwen4Assets.StandardRows;
+            int width = request.RootElement.TryGetProperty("width", out var w) ? w.GetInt32() : bound;
             ArgumentOutOfRangeException.ThrowIfLessThan(width, 1);
             ArgumentOutOfRangeException.ThrowIfGreaterThan(width, Qwen4.VerifyRows);
             bool speculate = draft is not null && width > 1;

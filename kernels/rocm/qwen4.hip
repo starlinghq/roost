@@ -153,6 +153,9 @@ extern "C" __global__ void mix_window_up(Step p) {
     else if (p.t == 5) mix_window<5>(p);
     else if (p.t == 6) mix_window<6>(p);
     else if (p.t == 7) mix_window<7>(p);
+    else if (p.t == 8) mix_window<8>(p);
+    else if (p.t == 9) mix_window<9>(p);
+    else if (p.t == 10) mix_window<10>(p);
 }
 
 extern "C" __global__ void mix_up(Step p) {
@@ -195,6 +198,9 @@ extern "C" __global__ void linear_windowed(Step p) {
     else if (p.t == 5) linear_window<5>(p);
     else if (p.t == 6) linear_window<6>(p);
     else if (p.t == 7) linear_window<7>(p);
+    else if (p.t == 8) linear_window<8>(p);
+    else if (p.t == 9) linear_window<9>(p);
+    else if (p.t == 10) linear_window<10>(p);
 }
 
 extern "C" __global__ void linear(Step p) {
@@ -334,7 +340,7 @@ extern "C" __global__ void ple_gate(Step p) {
     for (unsigned j = threadIdx.x; j < 2048; j += 256) p.d[start+j] = gate * p.c[j];
 }
 
-// Temporal convolution. One 16-entry ring (3 history + up to 6 unaccepted inputs) per dilation phase per channel.
+// Temporal convolution. One 16-entry ring (3 history + up to 9 unaccepted inputs) per dilation phase per channel.
 // At position zero the whole history is logically zero, including after a sequence reset.
 extern "C" __global__ void conv(Step p) {
     unsigned col = ix(), dil = p.y;
