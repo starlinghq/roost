@@ -18,13 +18,14 @@ namespace Starlings.Roost.Worker.Eager;
 /// <item><description>Gemm and LmHead pass <c>ShapeBucket</c> = the next power of two of M (or Selected) unless the arguments carry one, so cuBLASLt plans once per bucket and a row's result does not depend on the other rows (contract version 3).</description></item>
 /// <item><description>PagedAttention sets the mode from the batch (one token per sequence is decode, more is prefill; the generated forward leaves <c>Mode</c> at its default) and reads the batch tables for <c>plan()</c> from the host mirror of the step's plan region.</description></item>
 /// <item><description>LmHead writes float32 logits (C1 and <c>CpuOps</c>), whatever dtype the caller's logits span names; the span's length is taken as Selected * VocabPadded elements.</description></item>
-/// <item><description>GatedDeltaRule runs the recurrent variant for every length (no plan, any token count); the chunked prefill variant is the follow-up that needs a per-step plan.</description></item>
+/// <item><description>GatedDeltaRule uses the recurrent variant by default. Long single-sequence prefills can opt into a chunk plan shared across layers for one step.</description></item>
 /// <item><description>Argmax runs on the compute stream when the library offers the float32 variant. Older libraries use <see cref="CpuOps.Argmax"/> over a host copy. The fused GPU sampler is R-042.</description></item>
 /// <item><description>Sample and GeluAndMul have no kernel yet and report <see cref="Supports"/> false; Sample refuses every call, naming the contract version 4 features (penalties, stop flags, top logprobs, fp32 math) it asked for.</description></item>
 /// </list>
 /// </remarks>
 public readonly unsafe partial struct CudaOps : IRoostOps
 {
+    private const string ChunkVariant = "gated-delta-rule-chunk-aot";
     private const string RecurrentVariant = "gated-delta-rule-recurrent-aot";
 
     /// <inheritdoc/>

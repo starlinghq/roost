@@ -42,6 +42,15 @@ public sealed record EagerWorkerOptions
 
     /// <summary>Download the selected logits rows for host argmax and retain them in <see cref="EagerStepOutput.Logits"/>.</summary>
     public bool KeepLogits { get; init; }
+
+    /// <summary>
+    /// Prefer the experimental chunked Gated DeltaNet kernel for BF16 steps of at least 512 tokens on
+    /// single-sequence workers. Its reduction order can change greedy IDs. Off by default.
+    /// </summary>
+    public bool UseChunkedGdnPrefill { get; init; }
+
+    // Keep the arithmetic independent of which other requests happen to share a step.
+    internal bool ChunkedGdnEnabled => UseChunkedGdnPrefill && MaxSequences == 1;
 }
 
 /// <summary>What one step produced.</summary>
@@ -105,7 +114,10 @@ public sealed unsafe class EagerWorker : IDisposable
         _context = _library.CreateContext(options.Device, ContextOptions.Deterministic, _streams.Compute);
         var registry = new KernelRegistry();
         registry.Add(_library);
-        _session = new CudaOpsSession(registry, _context, Sm, _allocator, _streams.Compute);
+        _session = new CudaOpsSession(registry, _context, Sm, _allocator, _streams.Compute)
+        {
+            UseChunkedGdnPrefill = options.ChunkedGdnEnabled,
+        };
         _layout = model.Layout(options.MaxTokens, options.MaxSequences, options.MaxKvBlocks);
         Limits = new PlanLimits(
             options.MaxTokens,

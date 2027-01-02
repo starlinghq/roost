@@ -12,7 +12,7 @@ using Starlings.Roost.Worker.Weights;
 
 // R-025 GPU phase: greedy decode of Qwen3.5-0.8B on the eager worker through the executor path (C2 plan in, C2 result out),
 // then a dump of tokens, per-step logits and the op outputs of chosen steps for the CPU phase to compare.
-//   usage: gpu --ckpt <dir> --lock <lock.toml> --manifest <manifest.toml> --kernels <dir> --out <dump> [--new-tokens N] [--trace-prompt 0] [--trace-decode 2] [--allow-untested]
+//   usage: gpu --ckpt <dir> --lock <lock.toml> --manifest <manifest.toml> --kernels <dir> --out <dump> [--new-tokens N] [--trace-prompt 0] [--trace-decode 2] [--allow-untested] [--check-chunked-prefill]
 // Run it through tools/gpu-lease (CUDA_VISIBLE_DEVICES selects the leased device; ordinal 0 here). Everything returns
 // statuses or throws managed exceptions; nothing in it raises a signal.
 internal static unsafe class DecodeGpu
@@ -37,13 +37,14 @@ internal static unsafe class DecodeGpu
         var lockFile = WeightLock.Load(lockPath);
         var locked = lockFile.Get(Weights);
         var model = new ProbedQwen35EagerModel();
+        bool checkChunks = args.Contains("--check-chunked-prefill");
         var options = new EagerWorkerOptions
         {
             Device = 0,
-            MaxTokens = 64,
+            MaxTokens = checkChunks ? 640 : 64,
             MaxSequences = 1,
-            MaxKvBlocks = 8,
-            AttentionBlocks = 8,
+            MaxKvBlocks = checkChunks ? 80 : 8,
+            AttentionBlocks = checkChunks ? 80 : 8,
             RecurrentSlots = 1,
             KernelDirectory = kernels,
             AllowUntested = allowUntested,
@@ -237,6 +238,11 @@ internal static unsafe class DecodeGpu
             failures += CheckGreedyIds(model, options, manifest, Path.Combine(ckpt, Weights), locked, dump);
         }
 
+        if (checkChunks && failures == 0)
+        {
+            failures += CheckChunkedPrefill(executor, model, options, manifest, Path.Combine(ckpt, Weights), locked);
+        }
+
         Console.WriteLine(failures == 0 ? "PASS" : $"FAIL ({failures})");
         return failures == 0 ? 0 : 1;
     }
@@ -302,6 +308,57 @@ internal static unsafe class DecodeGpu
         long launches = worker.Session.Launches.GetValueOrDefault(OpId.Argmax);
         Console.WriteLine($"id-only replay: {checkedIds} tokens matched host argmax, device variant present={device}, Argmax launches={launches}");
         return launches == (device ? checkedIds : 0) ? 0 : 1;
+    }
+
+    // Compare the opt-in worker against the original recurrent path through the same C2 plans.
+    // Grow the chunk workspace, use a nonzero initial state, decode, then repeat from a fresh slot.
+    private static int CheckChunkedPrefill(EagerStepExecutor reference, ProbedQwen35EagerModel model, EagerWorkerOptions options, KernelManifest manifest, string path, LockedFile locked)
+    {
+        using var candidate = new EagerStepExecutor(model, options with { UseChunkedGdnPrefill = true, KeepLogits = false }, manifest, path, locked);
+        if (candidate.OpenDevice(0, new byte[16]) != Starlings.Roost.Transport.HandshakeReject.None ||
+            candidate.LoadWeights() != Starlings.Roost.Transport.HandshakeReject.None)
+        {
+            Console.WriteLine("FAIL opening the chunked prefill worker");
+            return 1;
+        }
+
+        var session = candidate.Worker!.Session;
+        var result = new byte[StepResultWriter.SizeFor(1, 1)];
+        var pattern = Prompts.All[2].Ids;
+        int[] prompt = [.. Enumerable.Range(0, 1089).Select(i => pattern[i % pattern.Length])];
+        ulong step = 1000;
+        for (ulong handle = 1; handle <= 2; handle++)
+        {
+            int position = 0;
+            int last = 0;
+            foreach (int length in new[] { 512, 577, 1, 1 })
+            {
+                int[] input = length == 1 ? [last] : prompt[position..(position + length)];
+                var pages = Enumerable.Range(0, (position + length + model.BlockSize - 1) / model.BlockSize).ToArray();
+                var row = new TestSequence(handle, input, position, pages, 0) { MaxNewTokensLeft = 8 };
+                var plan = PlanWriter.Write(++step, 2, row);
+                if (reference.Execute(plan, result).Fault != FaultClass.None || candidate.Execute(plan, result).Fault != FaultClass.None)
+                {
+                    Console.WriteLine($"FAIL chunked prefill step {step}");
+                    return 1;
+                }
+
+                last = reference.Worker!.LastOutput!.Tokens[0];
+                if (candidate.Worker.LastOutput!.Tokens[0] != last)
+                {
+                    Console.WriteLine($"FAIL chunked prefill step {step} disagrees with recurrent greedy ID {last}");
+                    return 1;
+                }
+
+                position += length;
+            }
+        }
+
+        bool chunk = session.ChosenVariants.Any(static v => v.Variant == "gated-delta-rule-chunk-aot");
+        bool decode = session.ChosenVariants.Any(static v => v.Variant == "gated-delta-rule-recurrent-aot");
+        bool original = reference.Worker!.Session.ChosenVariants.All(static v => v.Variant != "gated-delta-rule-chunk-aot");
+        Console.WriteLine($"chunked prefill: 8 IDs matched, chunk={chunk}, recurrent decode={decode}, reference stayed recurrent={original}");
+        return chunk && decode && original ? 0 : 1;
     }
 
     private static Func<Starlings.Roost.DeviceSpan, long, float[]> ReadDevice(EagerWorker worker) => (span, elements) =>

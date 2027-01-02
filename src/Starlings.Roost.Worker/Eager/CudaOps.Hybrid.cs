@@ -9,6 +9,7 @@ public readonly unsafe partial struct CudaOps
     public static void GatedDeltaRule(in GatedDeltaRuleArgs a)
     {
         var s = CudaOpsSession.Current;
+        nint table = s.UseChunkedGdnPrefill ? ChunkTable(a, s.StepTables) : 0;
         var p = new GatedDeltaRuleParams
         {
             StructSize = (uint)sizeof(GatedDeltaRuleParams),
@@ -22,7 +23,7 @@ public readonly unsafe partial struct CudaOps
             State = a.State,
             StateSlots = a.StateSlots,
             CuSeqlens = a.CuSeqlens,
-            CuSeqlensHost = s.HostAddressOf(a.CuSeqlens),
+            CuSeqlensHost = table,
             Batch = (uint)a.Batch,
             Tokens = (uint)a.Tokens,
             KHeads = (uint)a.KHeads,
@@ -36,7 +37,31 @@ public readonly unsafe partial struct CudaOps
             L2NormQk = a.L2NormQk ? 1u : 0u,
             Scale = a.Scale,
         };
-        s.Launch(s.Kernel(OpId.GatedDeltaRule, a.DType, preferred: RecurrentVariant), ref p);
+        var kernel = s.Kernel(OpId.GatedDeltaRule, a.DType, preferred: table != 0 ? ChunkVariant : RecurrentVariant);
+
+        // All layers see the same packed sequence boundaries. Replan on the next step, reusing one
+        // growable workspace across lengths. The recurrent variant has no plan.
+        s.Launch(kernel, ref p, PlanScope.PerStep);
+    }
+
+    internal static nint ChunkTable(in GatedDeltaRuleArgs a, (nint Device, nint Host, long Bytes) tables)
+    {
+        // Start at eight 64-token chunks to amortize the extra launches. Decode and short tails stay recurrent.
+        if (a.Tokens < 512 || a.Batch != 1 || a.DType != DType.BF16 ||
+            a.CuSeqlens.Dtype != DType.I32 || a.CuSeqlens.Length < 2)
+        {
+            return 0;
+        }
+
+        // plan() dereferences both int32 entries on the host. Require the entire table in the mirror.
+        nint offset = a.CuSeqlens.Address - tables.Device;
+        if (tables.Device == 0 || tables.Host == 0 || offset < 0 || tables.Bytes < 2 * sizeof(int) || offset > tables.Bytes - (2 * sizeof(int)))
+        {
+            return 0;
+        }
+
+        nint address = tables.Host + offset;
+        return address % sizeof(int) == 0 ? address : 0;
     }
 
     /// <inheritdoc/>
