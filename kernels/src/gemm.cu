@@ -254,24 +254,21 @@ RoostStatus PlanMm(RoostContext* ctx, const Mm& mm, uint64_t bucket_m, uint64_t 
   rec->has_bias = mm.has_bias;
   rec->workspace_bytes = result.workspaceSize;
   rec->algo = result.algo;
-  int32_t v = 0;
-  size_t written = 0;
-  if (cublasLtMatmulAlgoConfigGetAttribute(&result.algo, CUBLASLT_ALGO_CONFIG_ID, &v, sizeof(v), &written) ==
-      CUBLAS_STATUS_SUCCESS) {
-    rec->algo_id = v;
-  }
-  if (cublasLtMatmulAlgoConfigGetAttribute(&result.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &v, sizeof(v), &written) ==
-      CUBLAS_STATUS_SUCCESS) {
-    rec->tile_id = v;
-  }
-  if (cublasLtMatmulAlgoConfigGetAttribute(&result.algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &v, sizeof(v), &written) ==
-      CUBLAS_STATUS_SUCCESS) {
-    rec->stages_id = v;
-  }
-  if (cublasLtMatmulAlgoConfigGetAttribute(&result.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &v, sizeof(v), &written) ==
-      CUBLAS_STATUS_SUCCESS) {
-    rec->split_k = v;
-  }
+  // Zero is a valid tile or stage ID. An unreadable field must never select a decode kernel.
+  auto config = [&](cublasLtMatmulAlgoConfigAttributes_t key) -> int32_t {
+    int32_t value = 0;
+    size_t written = 0;
+    if (cublasLtMatmulAlgoConfigGetAttribute(&result.algo, key, &value, sizeof(value), &written) !=
+            CUBLAS_STATUS_SUCCESS ||
+        written != sizeof(value)) {
+      return -1;
+    }
+    return value;
+  };
+  rec->algo_id = config(CUBLASLT_ALGO_CONFIG_ID);
+  rec->tile_id = config(CUBLASLT_ALGO_CONFIG_TILE_ID);
+  rec->stages_id = config(CUBLASLT_ALGO_CONFIG_STAGES_ID);
+  rec->split_k = config(CUBLASLT_ALGO_CONFIG_SPLITK_NUM);
   return ROOST_STATUS_OK;
 }
 
@@ -397,7 +394,10 @@ extern "C" RoostStatus roost_gemm_plan(RoostContext* ctx, const void* params, co
   });
 }
 
-extern "C" RoostStatus roost_gemm_run(RoostContext* ctx, const void* params, const RoostWorkspace* ws, void* stream) {
+#include "ops/gemm_decode.cuh"
+
+static RoostStatus RunGemm(RoostContext* ctx, const void* params, const RoostWorkspace* ws, void* stream,
+                           bool decode) {
   using namespace roost_gemm;
   if (ctx == nullptr) return Fail(ROOST_STATUS_INVALID_ARGUMENT, "Gemm: ctx is NULL");
   if (auto s = CheckHeader(params, sizeof(RoostGemmParams), "Gemm")) return s;
@@ -416,8 +416,24 @@ extern "C" RoostStatus roost_gemm_run(RoostContext* ctx, const void* params, con
         rec.has_bias != mm.has_bias || mm.m > rec.bucket_m) {
       return Fail(ROOST_STATUS_INVALID_ARGUMENT, "Gemm: the plan was made for another shape bucket");
     }
+#if ROOST_SM == 86
+    if (decode && rec.workspace_bytes <= ws->device_bytes && roost_gemm::decode::Launch(mm, rec, static_cast<cudaStream_t>(stream))) {
+      return FromCuda(cudaGetLastError());
+    }
+#else
+    (void)decode;
+#endif
     return RunMm(ctx, mm, rec, ws->device, ws->device_bytes, stream);
   });
+}
+
+extern "C" RoostStatus roost_gemm_run(RoostContext* ctx, const void* params, const RoostWorkspace* ws, void* stream) {
+  return RunGemm(ctx, params, ws, stream, false);
+}
+
+extern "C" RoostStatus roost_gemm_decode_run(RoostContext* ctx, const void* params, const RoostWorkspace* ws,
+                                              void* stream) {
+  return RunGemm(ctx, params, ws, stream, true);
 }
 
 // ---- LmHead --------------------------------------------------------------------------------------------------------
