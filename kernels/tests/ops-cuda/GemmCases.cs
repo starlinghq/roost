@@ -47,6 +47,7 @@ internal static unsafe class GemmCases
         LmHead(c, DType.F16, 4096, 1024, 4128, 2, 0f);
         LmHeadPinning(c);
         Rejections(c);
+        Decode(c);
     }
 
     internal static string AlgoText(WorkspaceSet ws)
@@ -127,6 +128,81 @@ internal static unsafe class GemmCases
         if (weight is null)
         {
             b.Dispose();
+        }
+    }
+
+    // The CUDA specialization must preserve the corresponding pinned plan's reduction order.
+    // Use a private seed so the preceding conformance cases keep their original inputs.
+    private static void Decode(Ctx c)
+    {
+        const string variant = "gemm-decode-cuda";
+        var rng = new Rng(219);
+        foreach ((int n, int k, int bucket, float alpha) in new (int, int, int, float)[]
+        {
+            (16, 1024, 1, 1), (512, 1024, 1, 1), (2048, 1024, 1, 1),
+            (1024, 2048, 1, 1), (1024, 3584, 1, 1), (6144, 1024, 1, 1), (7168, 1024, 1, 1),
+            (7168, 1024, 1, 0.5f), (512, 1024, 8, 1), (64, 8, 1, 1),
+        })
+        {
+            string label = $"Gemm decode n={n} k={k} bucket={bucket} alpha={alpha}";
+            using var a = new Buf(DType.BF16, k).Randn(rng);
+            using var b = new Buf(DType.BF16, (long)n * k).Randn(rng, 1.0 / Math.Sqrt(k));
+            using var d = new Buf(DType.BF16, n);
+            a.Up();
+            b.Up();
+            var p = new GemmParams
+            {
+                StructSize = (uint)sizeof(GemmParams), A = a.DevSpan, B = b.DevSpan, D = d.DevSpan,
+                M = 1, N = (ulong)n, K = (ulong)k, TransposeB = 1, Alpha = alpha, ShapeBucket = (uint)bucket,
+            };
+            using WorkspaceSet ws = c.Lib.MakeWorkspace(variant, ref p);
+            c.Lib.PlanWith(variant, ref p, ws, c.Stream);
+            using WorkspaceSet reference = c.Lib.MakeWorkspace("gemm-cublaslt", ref p);
+            c.Lib.PlanWith("gemm-cublaslt", ref p, reference, c.Stream);
+            c.Lib.RunWith("gemm-cublaslt", ref p, reference, c.Stream);
+            using var expected = Ctx.Fetch(d);
+            d.FillDevice(0xFF);
+            c.Lib.RunWith(variant, ref p, ws, c.Stream);
+            using var actual = Ctx.Fetch(d);
+            c.Check($"{label} matches cuBLASLt", Compare.BytesEqual(actual, expected), AlgoText(ws));
+
+            (nint graph, nint exec) = Cuda.Capture(c.Stream, () => c.Lib.RunWith(variant, ref p, ws, c.Stream, sync: false));
+            try
+            {
+                // Replay with new data at the same address. Include cancellation to expose
+                // differences in FP32 reduction order even after the final BF16 rounding.
+                for (int i = 0; i < k; ++i)
+                {
+                    a.Set(i, 1);
+                }
+
+                for (int row = 0; row < Math.Min(n, 256); ++row)
+                {
+                    int start = row * k;
+                    for (int i = 0; i < k; ++i)
+                    {
+                        b.Set(start + i, 0);
+                    }
+
+                    b.Set(start, 1 << 30);
+                    b.Set(start + 1 + (row * 17 % (k - 2)), -(1 << 30));
+                    b.Set(start + k - 1, 1);
+                }
+
+                a.Up();
+                b.Up();
+                c.Lib.RunWith("gemm-cublaslt", ref p, reference, c.Stream);
+                using var changed = Ctx.Fetch(d);
+                d.FillDevice(0xFF);
+                Cuda.Launch(exec, c.Stream);
+                Cuda.Sync(c.Stream);
+                using var replayed = Ctx.Fetch(d);
+                c.Check($"{label} replay matches changed input", Compare.BytesEqual(replayed, changed));
+            }
+            finally
+            {
+                Cuda.Destroy(graph, exec);
+            }
         }
     }
 

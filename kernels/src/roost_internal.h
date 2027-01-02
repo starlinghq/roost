@@ -45,6 +45,7 @@ RoostStatus roost_paged_attention_plan(RoostContext*, const void*, const RoostWo
 RoostStatus roost_paged_attention_run(RoostContext*, const void*, const RoostWorkspace*, void*);
 RoostStatus roost_gemm_workspace(RoostContext*, const void*, RoostWorkspaceSizes*);
 RoostStatus roost_gemm_plan(RoostContext*, const void*, const RoostWorkspace*, void*);
+RoostStatus roost_gemm_decode_run(RoostContext*, const void*, const RoostWorkspace*, void*);
 RoostStatus roost_gemm_run(RoostContext*, const void*, const RoostWorkspace*, void*);
 RoostStatus roost_lm_head_workspace(RoostContext*, const void*, RoostWorkspaceSizes*);
 RoostStatus roost_lm_head_plan(RoostContext*, const void*, const RoostWorkspace*, void*);

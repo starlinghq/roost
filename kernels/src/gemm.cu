@@ -347,7 +347,10 @@ extern "C" RoostStatus roost_gemm_plan(RoostContext* ctx, const void* params, co
   });
 }
 
-extern "C" RoostStatus roost_gemm_run(RoostContext* ctx, const void* params, const RoostWorkspace* ws, void* stream) {
+#include "ops/gemm_decode.cuh"
+
+static RoostStatus RunGemm(RoostContext* ctx, const void* params, const RoostWorkspace* ws, void* stream,
+                           bool decode) {
   using namespace roost_gemm;
   if (ctx == nullptr) return Fail(ROOST_STATUS_INVALID_ARGUMENT, "Gemm: ctx is NULL");
   if (auto s = CheckHeader(params, sizeof(RoostGemmParams), "Gemm")) return s;
@@ -366,8 +369,24 @@ extern "C" RoostStatus roost_gemm_run(RoostContext* ctx, const void* params, con
         rec.has_bias != mm.has_bias || mm.m > rec.bucket_m) {
       return Fail(ROOST_STATUS_INVALID_ARGUMENT, "Gemm: the plan was made for another shape bucket");
     }
+#if ROOST_SM == 86
+    if (decode && rec.workspace_bytes <= ws->device_bytes && roost_gemm::decode::Launch(mm, rec, static_cast<cudaStream_t>(stream))) {
+      return FromCuda(cudaGetLastError());
+    }
+#else
+    (void)decode;
+#endif
     return RunMm(ctx, mm, rec, ws->device, ws->device_bytes, stream);
   });
+}
+
+extern "C" RoostStatus roost_gemm_run(RoostContext* ctx, const void* params, const RoostWorkspace* ws, void* stream) {
+  return RunGemm(ctx, params, ws, stream, false);
+}
+
+extern "C" RoostStatus roost_gemm_decode_run(RoostContext* ctx, const void* params, const RoostWorkspace* ws,
+                                              void* stream) {
+  return RunGemm(ctx, params, ws, stream, true);
 }
 
 // ---- LmHead --------------------------------------------------------------------------------------------------------

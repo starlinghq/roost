@@ -481,6 +481,23 @@ sha256 = "f287dd25bb38d1175cc96acfc345e36cb1b63dd7e2c8ca80cff7932a61c6d7e3"
 bytes = 4425616
 # END binaries gemm-cublaslt
 
+# Uses the same shape plans as gemm-cublaslt. SM86 specializes single-row BF16 projections
+# for matching reductions. Every other case runs the original cuBLASLt plan.
+[[ops.variants]]
+id = "gemm-decode-cuda"
+source = "roost"
+flags = ["graph_capturable", "deterministic", "batch_invariant", "needs_plan", "plan_per_shape"]
+
+[ops.variants.constraints]
+sm_min = 80
+act_dtypes = ["bf16"]
+layouts = ["row_major"]
+min_alignment = 16
+weight_dtypes = ["bf16"]
+
+# BEGIN binaries gemm-decode-cuda
+# END binaries gemm-decode-cuda
+
 [[ops]]
 op = "Embedding"
 
