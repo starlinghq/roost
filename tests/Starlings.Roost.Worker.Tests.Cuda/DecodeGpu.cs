@@ -333,7 +333,13 @@ internal static unsafe class DecodeGpu
         bool accounted = allocations.Sum(static x => x.Bytes) == worker.Allocator.AllocatedBytes &&
             allocations.Any(static x => x.Purpose == "decode graph reserve") == supported;
         Console.WriteLine($"decode graph: {step} ID and logit matches, replays={replays}, expected={expected}, accounted={accounted}");
+        // Two small parallel projections in each of 18 recurrent and six attention layers.
+        int parallel = worker.Session.CapturedParallelProjections;
+        int expectedParallel = supported && worker.Session.ChosenVariants
+            .Where(static v => v.Op == OpId.Gemm).All(static v => v.Variant == "gemm-cublaslt") ? 48 : 0;
+        Console.WriteLine($"parallel decode projections={parallel}, expected={expectedParallel}");
         return replays == expected && oracle.Session.DecodeReplays == 0 && accounted &&
+            parallel == expectedParallel && oracle.Session.CapturedParallelProjections == 0 &&
             worker.Session.Launches[OpId.Embedding] == (long)step && worker.Session.Launches[OpId.PagedAttention] == 6 * (long)step ? 0 : 1;
     }
 

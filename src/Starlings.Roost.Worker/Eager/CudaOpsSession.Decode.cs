@@ -24,6 +24,10 @@ public sealed unsafe partial class CudaOpsSession
     /// <summary>Single-token forwards replayed, excluding warm-up and initial capture.</summary>
     public long DecodeReplays { get; private set; }
 
+    internal WorkerStreams? CaptureStreams { get; init; }
+
+    internal int CapturedParallelProjections { get; private set; }
+
     internal DecodeGraph? Recording { get; private set; }
 
     // Only the owning worker calls this, always with the same arena, layout and plan region.
@@ -91,6 +95,7 @@ public sealed unsafe partial class CudaOpsSession
     {
         _warming = false;
         _replaying = false;
+        CapturedParallelProjections = 0;
         _unsupported = false;
         Recording = null;
         if (_decode is not null)
@@ -114,6 +119,7 @@ public sealed unsafe partial class CudaOpsSession
         private readonly List<nint> _graphs = [];
         private readonly List<PagedAttentionArgs> _attention = [];
         private readonly Dictionary<OpId, long> _counts = [];
+        private readonly DecodeProjections _projections = new();
         private bool _capturing;
 
         internal bool Ready => _graphs.Count != 0;
@@ -123,6 +129,46 @@ public sealed unsafe partial class CudaOpsSession
             MemoryMarshal.AsBytes(current.State).SequenceEqual(MemoryMarshal.AsBytes(_state.AsSpan()));
 
         internal void Count(OpId op) => _counts[op] = _counts.GetValueOrDefault(op) + 1;
+
+        // No plan or result copies are submitted while recording a piece.
+        // Capture the fork and join as graph edges. Replay still launches on compute.
+        internal nint CaptureStream<T>(string variant, in T args, long key)
+            where T : unmanaged
+        {
+            if (!_capturing || owner.CaptureStreams is not { } streams)
+            {
+                return owner.Stream;
+            }
+
+            bool active = _projections.Active;
+            if (!_projections.Append(variant, args, key))
+            {
+                Join();
+                return owner.Stream;
+            }
+
+            if (!active)
+            {
+                streams.CopyWaitsForCompute();
+            }
+
+            if (!_projections.OnCopy)
+            {
+                return owner.Stream;
+            }
+
+            owner.CapturedParallelProjections++;
+            return streams.Copy;
+        }
+
+        private void Join()
+        {
+            if (_projections.Active)
+            {
+                owner.CaptureStreams!.ComputeWaitsForCopy();
+                _projections.Clear();
+            }
+        }
 
         internal void BeforeAttention(in PagedAttentionArgs args)
         {
@@ -138,6 +184,7 @@ public sealed unsafe partial class CudaOpsSession
 
         internal void End()
         {
+            Join();
             nint graph = 0;
             int status = CudaRuntime.cudaStreamEndCapture(owner.Stream, &graph);
             _capturing = false;
