@@ -30,6 +30,38 @@ internal static class Ht4Tests
         return table;
     }
 
+    private static void CheckDraftPacking(HipSession gpu)
+    {
+        const int Elements = 3 * 2048;
+        const int Header = 16 * sizeof(float);
+        byte[] source = new byte[Header + (Elements / 2) + (Elements / 16)];
+        new Random(932).NextBytes(source);
+        var buffer = gpu.Allocate((ulong)source.Length, DType.U8);
+        gpu.Upload<byte>(buffer, source);
+        gpu.Enqueue(gpu.Lookup("mtp_repack"), Elements / 2048, 1, buffer.Address);
+        byte[] packed = new byte[source.Length];
+        gpu.Download<byte>(buffer, packed);
+        const int Scales = Header + (Elements / 2);
+        if (!packed.AsSpan(0, Header).SequenceEqual(source.AsSpan(0, Header))
+            || !packed.AsSpan(Scales).SequenceEqual(source.AsSpan(Scales)))
+        {
+            throw new InvalidDataException("Draft expert codebook or scales changed.");
+        }
+
+        for (int i = 0; i < Elements; ++i)
+        {
+            int index = (i & ~255) + ((i % 32) * 8) + ((i % 256) / 32);
+            int expected = (source[Header + (i / 2)] >> (4 * (i % 2))) & 15;
+            int actual = (packed[Header + (index / 2)] >> (4 * (index % 2))) & 15;
+            if (expected != actual)
+            {
+                throw new InvalidDataException($"Changed draft expert code at {i}.");
+            }
+        }
+
+        Console.WriteLine($"PASS: {Elements} draft expert codes, codebook and scales.");
+    }
+
     private static void CheckRouter(HipSession gpu)
     {
         const int Rows = 4;
@@ -167,6 +199,7 @@ internal static class Ht4Tests
         CheckLinearLayout();
         using var file = new HgnFile(checkpoint);
         CheckRouter(gpu);
+        CheckDraftPacking(gpu);
         var table = Codebook();
         var decoded = gpu.Allocate((ulong)table.Length, DType.F32);
         var actual = new float[table.Length];
