@@ -46,6 +46,7 @@ internal static unsafe class GdnCases
         Case(lib, r, stream, c, "chunk/one sequence 1000 contiguous views, initial state", [1000], strided: false, init: true, decay: 0.2, seed: 13);
         Case(lib, r, stream, c, "chunk/chunk boundaries [64,128,65,1,0,63] incl. an empty sequence", [64, 128, 65, 1, 0, 63], strided: true, init: true, decay: 0.2, seed: 14);
         Case(lib, r, stream, c, "chunk/strong decay (g down to -2.5) [200,40]", [200, 40], strided: true, init: true, decay: 2.5, seed: 15);
+        DecodeViews(lib, r, stream, x);
         Case(lib, r, stream, x, "recurrent/decode 4 x 1 token, strided views, initial state", [1, 1, 1, 1], strided: true, init: true, decay: 0.2, seed: 21);
         Case(lib, r, stream, x, "recurrent/packed [5,1,1], contiguous views", [5, 1, 1], strided: false, init: true, decay: 0.2, seed: 22);
         Case(lib, r, stream, x, "recurrent/one sequence of 3 tokens, no initial state", [3], strided: true, init: false, decay: 0.2, seed: 23);
@@ -70,9 +71,49 @@ internal static unsafe class GdnCases
         }
 
         var x = recurrent.Value;
+        DecodeViews(lib, r, stream, x);
         Case(lib, r, stream, x, "recurrent/decode 4 x 1 token, strided views, initial state", [1, 1, 1, 1], strided: true, init: true, decay: 0.2, seed: 21);
         Case(lib, r, stream, x, "recurrent/packed [5,1,1], contiguous views", [5, 1, 1], strided: false, init: true, decay: 0.2, seed: 22);
         Case(lib, r, stream, x, "recurrent/32 sequences x 1 token (serving-size decode batch)", Enumerable.Repeat(1, 32).ToArray(), strided: true, init: true, decay: 0.2, seed: 26);
+    }
+
+    // One row of the fused projection is dense despite its stride. Force staging with an unaligned
+    // input and prefix array, then compare the direct path and the output-overlaps-query fallback.
+    private static void DecodeViews(Library lib, Report r, nint stream, in OpEntry entry)
+    {
+        using var d = Make([1], true, 0.2, 67, 3, [2]);
+        using var shifted = new Buf(DType.BF16, Fused + 1);
+        using var cu = Buf.FromI32(-1, 0, 1);
+        Cuda.Upload(shifted.Device + 2, d.Fused.Host, d.Fused.Bytes);
+        cu.ToDevice();
+        d.Cu.ToDevice();
+        d.G.ToDevice();
+        d.Beta.ToDevice();
+        d.Slots.ToDevice();
+
+        var staged = GpuParams(d, true);
+        staged.Q.Address = shifted.Device + 2;
+        staged.CuSeqlens.Address = cu.Device + sizeof(int);
+        d.Fused.ToDevice();
+        d.Pool.ToDevice();
+        Execute(lib, entry, staged, stream);
+        var expected = d.Output.FromDevice();
+        var state = d.Pool.FromDevice();
+        foreach (bool alias in new[] { false, true })
+        {
+            d.Pool.ToDevice();
+            Cuda.Fill(d.Output.Device, 0xFF, d.Output.Bytes);
+            var p = GpuParams(d, true);
+            if (alias)
+            {
+                p.Output = p.Q;
+            }
+
+            Execute(lib, entry, p, stream);
+            var result = alias ? d.Fused.FromDevice() : d.Output.FromDevice();
+            bool same = result.AsSpan(0, expected.Length).SequenceEqual(expected) && d.Pool.FromDevice().AsSpan().SequenceEqual(state);
+            r.Check(same, $"gdn/decode-views/alias={alias}", "output and all state slots equal staged decode bitwise");
+        }
     }
 
     // A negative slot with tokens is outside the contract (CpuOps throws), but the library must stay deterministic: the

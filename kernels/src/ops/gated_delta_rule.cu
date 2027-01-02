@@ -168,18 +168,16 @@ __global__ void GatherViewsKernel(Views views, uint32_t tokens) {
   }
 }
 
-// dense[b] = pool[slots[b]] for sequences with tokens (empty or negative-slot sequences are skipped: their slot may be
-// unset). blockIdx.x is the sequence (x allows 2^31 - 1 sequences, y only 65535); blockIdx.y strides the state.
+// Write every row, including zeros for skipped sequences. This avoids clearing the entire dense buffer
+// before overwriting it with the live slots. An empty sequence can have an unset slot.
 __global__ void GatherStateKernel(const float4* pool, const int32_t* slots, const int32_t* cu, float4* dense) {
   const int b = blockIdx.x;
   const int32_t slot = slots[b];
-  if (cu[b + 1] <= cu[b] || slot < 0) {
-    return;
-  }
+  const bool live = cu[b + 1] > cu[b] && slot >= 0;
   const uint64_t n = kStateElems / 4;
   for (uint64_t i = static_cast<uint64_t>(blockIdx.y) * blockDim.x + threadIdx.x; i < n;
        i += static_cast<uint64_t>(gridDim.y) * blockDim.x) {
-    dense[static_cast<uint64_t>(b) * n + i] = pool[static_cast<uint64_t>(slot) * n + i];
+    dense[static_cast<uint64_t>(b) * n + i] = live ? pool[static_cast<uint64_t>(slot) * n + i] : float4{};
   }
 }
 
@@ -490,8 +488,7 @@ extern "C" RoostStatus roost_gdn_chunk_run(RoostContext* ctx, const void* params
   // The fused kkt+solve kernel writes only the lower-triangular blocks of A and relies on zeroed memory (S3).
   ROOST_CHECK_CUDA(cudaMemsetAsync(a, 0, uint64_t{p.tokens} * kHeads * kChunk * 2, stream_));
   ROOST_CHECK(GatherViews(p, qn, kn, vc, true, stream_));
-  // h0 is zeroed first so a sequence the gather skips (negative slot) starts from a zero state, deterministically.
-  ROOST_CHECK_CUDA(cudaMemsetAsync(h0, 0, uint64_t{p.batch} * kStateElems * 4, stream_));
+  // The no-initial-state chunk kernel takes no h0 pointer.
   if (p.use_initial_state != 0) {
     ROOST_CHECK(StateMove(false, p.state.address, p, cu, h0, stream_));
   }
@@ -621,13 +618,38 @@ extern "C" RoostStatus roost_gdn_recurrent_run(RoostContext* ctx, const void* pa
   auto* h0 = reinterpret_cast<float*>(dev + l.h0);
   auto* ht = reinterpret_cast<float*>(dev + l.ht);
 
-  // The kernel needs 16-byte aligned cu_seqlens; the caller's copy may not be, so it is copied into the workspace.
-  ROOST_CHECK_CUDA(cudaMemcpyAsync(cu, p.cu_seqlens.address, 4 * (uint64_t{p.batch} + 1), cudaMemcpyDeviceToDevice, stream_));
-  // The recurrent kernel normalises q and k itself: the views are copied raw.
-  ROOST_CHECK(GatherViews(p, q, k, v, false, stream_));
-  ROOST_CHECK_CUDA(cudaMemsetAsync(h0, 0, uint64_t{p.batch} * kStateElems * 4, stream_));
+  // The AOT kernel requires 16-byte alignment. A single token is already dense even when the views
+  // have a larger row stride. Keep staging for unaligned inputs and when output could overwrite a view.
+  const uint64_t bytes = uint64_t{p.tokens} * kRow * 2;
+  auto separate = [](const void* input, uint64_t input_bytes, const void* output, uint64_t output_bytes) {
+    const auto src = reinterpret_cast<uintptr_t>(input);
+    const auto dst = reinterpret_cast<uintptr_t>(output);
+    return src < dst ? dst - src >= input_bytes : src - dst >= output_bytes;
+  };
+  auto direct = [&](const void* input, uint64_t input_bytes) {
+    return roost_hybrid::Aligned(input, 16) && separate(input, input_bytes, p.output.address, bytes);
+  };
+  // Scatter still reads cu while writing the state pool.
+  const uint64_t cu_bytes = 4 * (uint64_t{p.batch} + 1);
+  if (direct(p.cu_seqlens.address, cu_bytes) &&
+      separate(p.cu_seqlens.address, cu_bytes, p.state.address, p.state.length * sizeof(float))) {
+    cu = static_cast<int32_t*>(p.cu_seqlens.address);
+  } else {
+    ROOST_CHECK_CUDA(cudaMemcpyAsync(cu, p.cu_seqlens.address, cu_bytes, cudaMemcpyDeviceToDevice, stream_));
+  }
+  const bool dense = p.tokens == 1 || (Stride(p.q_stride, kRow) == kRow && Stride(p.k_stride, kRow) == kRow &&
+                                      Stride(p.v_stride, kRow) == kRow);
+  if (dense && direct(p.q.address, bytes) && direct(p.k.address, bytes) && direct(p.v.address, bytes)) {
+    q = static_cast<__nv_bfloat16*>(p.q.address);
+    k = static_cast<__nv_bfloat16*>(p.k.address);
+    v = static_cast<__nv_bfloat16*>(p.v.address);
+  } else {
+    ROOST_CHECK(GatherViews(p, q, k, v, false, stream_));
+  }
   if (p.use_initial_state != 0) {
     ROOST_CHECK(StateMove(false, p.state.address, p, cu, h0, stream_));
+  } else {
+    ROOST_CHECK_CUDA(cudaMemsetAsync(h0, 0, uint64_t{p.batch} * kStateElems * 4, stream_));
   }
   float scale_arg = Scale(p);
   const int32_t t = static_cast<int32_t>(p.tokens);
