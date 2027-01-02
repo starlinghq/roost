@@ -296,7 +296,10 @@ public sealed unsafe class EagerWorker : IDisposable
             !_session.UseChunkedGdnPrefill && input.MaxSequences == 1 && input.Sequences == 1 &&
             input.Tokens == 1 && input.Selected == 1)
         {
-            _session.Decode(fixedModel, input);
+            nint gateScratch = singleToken && fixedModel is ISingleUseGateModel
+                ? DecodeProjections.GateScratch(_arena.Address, _arena.Bytes, layout.ArenaBytes)
+                : 0;
+            _session.Decode(fixedModel, input, gateScratch);
         }
         else
         {

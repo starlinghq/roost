@@ -4,8 +4,9 @@ namespace Starlings.Roost.Worker.Eager;
 
 // During capture, keep the wide projections on the compute stream and put the two
 // independent narrow projections on the copy stream. Repeated widths share a GEMM
-// workspace and stay ordered on one stream. Any other operation ends the group.
-internal sealed class DecodeProjections
+// workspace and stay ordered on one stream. A recurrent group may also compute
+// single-use gates on the copy stream before the delta rule joins the two paths.
+internal sealed class DecodeProjections(nint gateScratch = 0)
 {
     private enum Next
     {
@@ -16,6 +17,7 @@ internal sealed class DecodeProjections
         Narrow,
         Second,
         End,
+        Gates,
     }
 
     private readonly List<DeviceSpan> _reads = [];
@@ -26,9 +28,23 @@ internal sealed class DecodeProjections
     private long _firstKey;
     private long _secondKey;
 
+    private nint _a;
+    private nint _b;
+    private nint _g;
+    private nint _beta;
+
+    internal bool GatesPending => _next == Next.Gates;
+
     internal bool Active => _next != Next.Start;
 
-    internal bool OnCopy => _next is Next.Second or Next.End;
+    internal bool OnCopy => _next is Next.Second or Next.End or Next.Gates;
+
+    // Use the last aligned 256 bytes of the existing arena only when the one-token
+    // layout leaves them entirely unused. Each output gets a separate 128-byte slot.
+    internal static nint GateScratch(nint arena, long bytes, long used) =>
+        arena != 0 && used >= 0 && bytes >= 256 && used <= bytes - 256
+            ? arena + checked((nint)(bytes - 256))
+            : 0;
 
     internal void Clear()
     {
@@ -82,7 +98,17 @@ internal sealed class DecodeProjections
                     return false;
                 }
 
-                _next = _next == Next.Narrow ? Next.Second : Next.End;
+                if (_next == Next.Narrow)
+                {
+                    _a = g.D.Address;
+                    _next = Next.Second;
+                }
+                else
+                {
+                    _b = g.D.Address;
+                    _next = Next.End;
+                }
+
                 return true;
             default:
                 return false;
@@ -93,6 +119,53 @@ internal sealed class DecodeProjections
         _writes.Add(g.D);
         return true;
     }
+
+    // The usual G output aliases the shared projection input. Redirect both gate
+    // outputs so the wide projections can still read that input on compute.
+    internal bool TryGates(string variant, ref GatedDeltaRuleGatesParams p)
+    {
+        if (gateScratch == 0 || _next != Next.End || _narrow != 16 || variant != "gated-delta-rule-gates-cuda" ||
+            p.Tokens != 1 || p.VHeads != 16 || p.A.Address != _a || p.B.Address != _b ||
+            p.A.Dtype != DType.BF16 || p.B.Dtype != DType.BF16 || p.A.Length != 16 || p.B.Length != 16 ||
+            !GateRows(p.G, p.Beta))
+        {
+            return false;
+        }
+
+        // A and B are the two preceding narrow outputs, already checked against
+        // all wide writes. The gate parameters must also be independent of those writes.
+        foreach (var write in _writes)
+        {
+            if (Overlaps(write, p.ALog) || Overlaps(write, p.DtBias))
+            {
+                return false;
+            }
+        }
+
+        _g = p.G.Address;
+        _beta = p.Beta.Address;
+        p.G.Address = gateScratch;
+        p.Beta.Address = gateScratch + 128;
+        _next = Next.Gates;
+        return true;
+    }
+
+    internal void ConsumeGates(ref GatedDeltaRuleParams p)
+    {
+        if (!GatesPending || p.Tokens != 1 || p.Batch != 1 || p.VHeads != 16 ||
+            p.G.Address != _g || p.Beta.Address != _beta || !GateRows(p.G, p.Beta))
+        {
+            throw new InvalidOperationException("The delta rule did not consume the captured gate rows");
+        }
+
+        p.G.Address = gateScratch;
+        p.Beta.Address = gateScratch + 128;
+        _next = Next.End;
+    }
+
+    private static bool GateRows(DeviceSpan g, DeviceSpan beta) =>
+        g.Address != 0 && g.Dtype == DType.F32 && g.Length == 16 &&
+        beta.Address != 0 && beta.Dtype == DType.BF16 && beta.Length == 16 && !Overlaps(g, beta);
 
     private bool Independent(in GemmParams g)
     {

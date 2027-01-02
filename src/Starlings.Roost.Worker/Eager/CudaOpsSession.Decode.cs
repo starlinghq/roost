@@ -14,6 +14,15 @@ public interface IFixedDecodeModel : IEagerModel
 {
 }
 
+/// <summary>
+/// A fixed decode binding where each GatedDeltaRuleGates produces two temporary rows
+/// consumed only by the immediately following GatedDeltaRule. During capture the worker
+/// may put those rows outside the one-token layout and reuse them after that call.
+/// </summary>
+public interface ISingleUseGateModel : IFixedDecodeModel
+{
+}
+
 public sealed unsafe partial class CudaOpsSession
 {
     private DecodeGraph? _decode;
@@ -28,10 +37,12 @@ public sealed unsafe partial class CudaOpsSession
 
     internal int CapturedParallelProjections { get; private set; }
 
+    internal int CapturedParallelGates { get; private set; }
+
     internal DecodeGraph? Recording { get; private set; }
 
     // Only the owning worker calls this, always with the same arena, layout and plan region.
-    internal void Decode(IFixedDecodeModel model, in EagerForward input)
+    internal void Decode(IFixedDecodeModel model, in EagerForward input, nint gateScratch)
     {
         if (_decode is not null && !_decode.Matches(input))
         {
@@ -56,7 +67,7 @@ public sealed unsafe partial class CudaOpsSession
                 {
                     nuint free, total;
                     CudaCheck.Runtime(CudaRuntime.cudaMemGetInfo(&free, &total), "cudaMemGetInfo");
-                    var warmed = new DecodeGraph(this, input);
+                    var warmed = new DecodeGraph(this, input, gateScratch);
                     if (_allocator.TryReserveDecodeGraph(free))
                     {
                         _decode = warmed;
@@ -96,6 +107,7 @@ public sealed unsafe partial class CudaOpsSession
         _warming = false;
         _replaying = false;
         CapturedParallelProjections = 0;
+        CapturedParallelGates = 0;
         _unsupported = false;
         Recording = null;
         if (_decode is not null)
@@ -112,14 +124,14 @@ public sealed unsafe partial class CudaOpsSession
 
     // The CUDA graphs retain pointers to workspaces, model tensors and the worker's plan tables.
     // Attention plans depend on the host mirror, so they run normally between graph launches.
-    internal sealed class DecodeGraph(CudaOpsSession owner, in EagerForward input) : IDisposable
+    internal sealed class DecodeGraph(CudaOpsSession owner, in EagerForward input, nint gateScratch) : IDisposable
     {
         private readonly DeviceSpan[] _weights = input.Weights.ToArray();
         private readonly DeviceSpan[] _state = input.State.ToArray();
         private readonly List<nint> _graphs = [];
         private readonly List<PagedAttentionArgs> _attention = [];
         private readonly Dictionary<OpId, long> _counts = [];
-        private readonly DecodeProjections _projections = new();
+        private readonly DecodeProjections _projections = new(gateScratch);
         private bool _capturing;
 
         internal bool Ready => _graphs.Count != 0;
@@ -132,11 +144,28 @@ public sealed unsafe partial class CudaOpsSession
 
         // No plan or result copies are submitted while recording a piece.
         // Capture the fork and join as graph edges. Replay still launches on compute.
-        internal nint CaptureStream<T>(string variant, in T args, long key)
+        internal nint CaptureStream<T>(string variant, ref T args, long key)
             where T : unmanaged
         {
             if (!_capturing || owner.CaptureStreams is not { } streams)
             {
+                return owner.Stream;
+            }
+
+            // The producer and consumer receive the same temporary addresses. The
+            // consumer runs on compute after the normal join, before scratch is reused.
+            if (args is GatedDeltaRuleGatesParams gates && _projections.TryGates(variant, ref gates))
+            {
+                args = (T)(object)gates;
+                owner.CapturedParallelGates++;
+                return streams.Copy;
+            }
+
+            if (_projections.GatesPending && args is GatedDeltaRuleParams delta)
+            {
+                _projections.ConsumeGates(ref delta);
+                args = (T)(object)delta;
+                Join();
                 return owner.Stream;
             }
 
@@ -163,6 +192,11 @@ public sealed unsafe partial class CudaOpsSession
 
         private void Join()
         {
+            if (_projections.GatesPending)
+            {
+                throw new InvalidOperationException("The captured gate rows must be consumed by the next delta rule");
+            }
+
             if (_projections.Active)
             {
                 owner.CaptureStreams!.ComputeWaitsForCopy();

@@ -23,9 +23,9 @@ public sealed class ParallelProjectionTests
         Alpha = 1,
     };
 
-    private static DecodeProjections Recurrent()
+    private static DecodeProjections Recurrent(nint scratch = 0)
     {
-        var group = new DecodeProjections();
+        var group = new DecodeProjections(scratch);
         var conv = new CausalConv1dParams
         {
             Input = Span(0x20000, 6144),
@@ -44,6 +44,100 @@ public sealed class ParallelProjectionTests
         Assert.True(group.Append(Gemm, Projection(2048, 0x20000), 2));
         Assert.False(group.OnCopy);
         return group;
+    }
+
+    private const string Gates = "gated-delta-rule-gates-cuda";
+
+    private static DecodeProjections WithRows(nint scratch = 0x90000)
+    {
+        var group = Recurrent(scratch);
+        Assert.True(group.Append(Gemm, Projection(16, 0x70000), 3));
+        Assert.True(group.Append(Gemm, Projection(16, 0x71000), 3));
+        return group;
+    }
+
+    private static GatedDeltaRuleGatesParams Rows() => new()
+    {
+        Tokens = 1,
+        VHeads = 16,
+        A = Span(0x70000, 16),
+        B = Span(0x71000, 16),
+        ALog = Span(0x80000, 16, DType.F32),
+        DtBias = Span(0x81000, 16),
+        G = Span(0x10000, 16, DType.F32), // Reuses the input of the wide projections.
+        Beta = Span(0x11000, 16),
+    };
+
+    [Fact]
+    public void GateScratchCannotOverlapTheOneTokenLayout()
+    {
+        Assert.Equal((nint)0x90000, DecodeProjections.GateScratch(0x80000, 0x10100, 0x10000));
+        Assert.Equal(0, DecodeProjections.GateScratch(0x80000, 0x10100, 0x10001));
+        Assert.Equal(0, DecodeProjections.GateScratch(0x80000, 128, 128));
+        Assert.Equal(0, DecodeProjections.GateScratch(0, 0x10100, 0x10000));
+    }
+
+    [Fact]
+    public void GateRowsMoveTogetherUntilTheDeltaRuleConsumesThem()
+    {
+        var group = WithRows();
+        var rows = Rows();
+        var delta = new GatedDeltaRuleParams { G = rows.G, Beta = rows.Beta, Tokens = 1, Batch = 1, VHeads = 16 };
+        Assert.True(group.TryGates(Gates, ref rows));
+        Assert.True(group.GatesPending);
+        Assert.True(group.OnCopy);
+        Assert.Equal((nint)0x90000, rows.G.Address);
+        Assert.Equal((nint)0x90080, rows.Beta.Address);
+        group.ConsumeGates(ref delta);
+        Assert.Equal(rows.G, delta.G);
+        Assert.Equal(rows.Beta, delta.Beta);
+        Assert.False(group.GatesPending);
+        group.Clear();
+        Assert.False(group.Active);
+    }
+
+    [Fact]
+    public void IncompleteGroupsUnavailableScratchAndUnrecognisedGatesKeepOriginalAddresses()
+    {
+        var rows = Rows();
+        Assert.False(Recurrent(0x90000).TryGates(Gates, ref rows));
+        Assert.False(WithRows(0).TryGates(Gates, ref rows));
+        Assert.False(WithRows().TryGates("unknown", ref rows));
+        Assert.Equal(Rows(), rows);
+    }
+
+    [Fact]
+    public void WideWritesAndUnexpectedGateInputsPreventOverlap()
+    {
+        var rows = Rows();
+        foreach (var other in new[]
+        {
+            rows with { A = rows.B },
+            rows with { B = rows.A },
+            rows with { Tokens = 2 },
+            rows with { VHeads = 32 },
+            rows with { A = Span(0x70000, 32) },
+            rows with { G = Span(0x10000, 16) },
+            rows with { Beta = Span(0x11000, 15) },
+            rows with { ALog = Span(0x2fff0, 16, DType.F32) },
+            rows with { DtBias = Span(0x50000, 16) },
+        })
+        {
+            var p = other;
+            Assert.False(WithRows().TryGates(Gates, ref p));
+            Assert.Equal(other, p);
+        }
+    }
+
+    [Fact]
+    public void MismatchedConsumerCannotReadStaleGates()
+    {
+        var rows = Rows();
+        var group = WithRows();
+        var wrong = new GatedDeltaRuleParams { G = rows.G, Beta = rows.B, Tokens = 1, Batch = 1, VHeads = 16 };
+        Assert.True(group.TryGates(Gates, ref rows));
+        Assert.Throws<InvalidOperationException>(() => group.ConsumeGates(ref wrong));
+        Assert.True(group.GatesPending);
     }
 
     [Fact]

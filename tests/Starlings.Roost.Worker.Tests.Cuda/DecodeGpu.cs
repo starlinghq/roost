@@ -246,8 +246,12 @@ internal static unsafe class DecodeGpu
         Console.WriteLine($"dump written to {outPath}");
         if (failures == 0)
         {
-            failures += CheckGreedyIds(new Qwen35EagerModel(), options, manifest, Path.Combine(ckpt, Weights), locked, dump);
-            failures += CheckDecodeGraph(executor, options, manifest, Path.Combine(ckpt, Weights), locked);
+            string weightPath = Path.Combine(ckpt, Weights);
+            failures += CheckGreedyIds(new Qwen35EagerModel(), options, manifest, weightPath, locked, dump);
+            // The one-token layout rounds up to 64 tokens. Exercise both an equal-sized arena
+            // and one with room to stage gates, even when chunked prefill testing is off.
+            failures += CheckDecodeGraph(executor, options with { MaxTokens = 64 }, manifest, weightPath, locked, expectGateScratch: false);
+            failures += CheckDecodeGraph(executor, options with { MaxTokens = Math.Max(128, options.MaxTokens) }, manifest, weightPath, locked, expectGateScratch: true);
         }
 
         if (checkChunks && failures == 0)
@@ -261,7 +265,8 @@ internal static unsafe class DecodeGpu
 
     // Keep an eager probe as the oracle. Cross a KV page boundary during replay, grow prefill
     // scratch on another request, change the page mapping, then reload the weights.
-    private static int CheckDecodeGraph(EagerStepExecutor reference, EagerWorkerOptions options, KernelManifest manifest, string path, LockedFile locked)
+    private static int CheckDecodeGraph(EagerStepExecutor reference, EagerWorkerOptions options, KernelManifest manifest,
+        string path, LockedFile locked, bool expectGateScratch)
     {
         const long Budget = 4L << 30;
         var model = new Qwen35EagerModel();
@@ -338,7 +343,11 @@ internal static unsafe class DecodeGpu
         int expectedParallel = supported && worker.Session.ChosenVariants
             .Where(static v => v.Op == OpId.Gemm).All(static v => v.Variant == "gemm-cublaslt") ? 48 : 0;
         Console.WriteLine($"parallel decode projections={parallel}, expected={expectedParallel}");
+        int gates = worker.Session.CapturedParallelGates;
+        int expectedGates = expectedParallel == 48 && expectGateScratch ? 18 : 0;
+        Console.WriteLine($"parallel decode gates={gates}, expected={expectedGates}, max tokens={options.MaxTokens}");
         return replays == expected && oracle.Session.DecodeReplays == 0 && accounted &&
+            gates == expectedGates && oracle.Session.CapturedParallelGates == 0 &&
             parallel == expectedParallel && oracle.Session.CapturedParallelProjections == 0 &&
             worker.Session.Launches[OpId.Embedding] == (long)step && worker.Session.Launches[OpId.PagedAttention] == 6 * (long)step ? 0 : 1;
     }
