@@ -40,6 +40,7 @@ internal static unsafe class GemmCases
         Gemm(c, DType.BF16, "alpha", 17, 1024, 2048, true, false, 0.5f, 0f, 0);
         Gemm(c, DType.F16, "alpha", 5, 512, 1024, false, false, 2f, 0f, 64);
         Gemm(c, DType.BF16, "small-k8", 4, 64, 8, true, false, 1f, 0f, 0);
+        Decode(c);
         Pinning(c);
         LmHead(c, DType.BF16, 4096, 1024, 4096, 1, 0f);
         LmHead(c, DType.BF16, 4096, 1024, 4096, 3, 0f);
@@ -47,7 +48,6 @@ internal static unsafe class GemmCases
         LmHead(c, DType.F16, 4096, 1024, 4128, 2, 0f);
         LmHeadPinning(c);
         Rejections(c);
-        Decode(c);
     }
 
     internal static string AlgoText(WorkspaceSet ws)
@@ -141,6 +141,8 @@ internal static unsafe class GemmCases
         {
             (16, 1024, 1, 1), (512, 1024, 1, 1), (2048, 1024, 1, 1),
             (1024, 2048, 1, 1), (1024, 3584, 1, 1), (6144, 1024, 1, 1), (7168, 1024, 1, 1),
+            // A single row using a prefill plan keeps that plan's reduction order.
+            (2048, 1024, 2048, 1), (6144, 1024, 4096, 1), (7168, 1024, 16384, 1),
             (7168, 1024, 1, 0.5f), (512, 1024, 8, 1), (64, 8, 1, 1),
         })
         {
