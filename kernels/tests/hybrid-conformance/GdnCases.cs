@@ -65,6 +65,7 @@ internal static unsafe class GdnCases
             Case(lib, r, stream, cuda, "cuda/packed, strided, strong decay", [17, 0, 64, 1], strided: true, init: true, decay: 2.5, seed: 35);
             NegativeSlot(lib, r, stream, cuda, "cuda");
             BatchInvariance(lib, r, stream, cuda, "cuda");
+            ValueViews(lib, r, stream, x, cuda);
             DecodeViews(lib, r, stream, cuda);
         }
 
@@ -102,6 +103,8 @@ internal static unsafe class GdnCases
         {
             CompareRecurrent(lib, r, stream, x, cuda, [1], strided: false, init: true, scale: 0);
             CompareRecurrent(lib, r, stream, x, cuda, [1, 0, 65, 256], strided: true, init: true, scale: 0);
+            CompareRecurrent(lib, r, stream, x, cuda, [19, 20, 21, 0, 39, 40, 41, 333], strided: true, init: true, scale: 0);
+            ValueViews(lib, r, stream, x, cuda);
         }
 
         DecodeViews(lib, r, stream, x);
@@ -145,6 +148,53 @@ internal static unsafe class GdnCases
         bool outputs = d.Output.FromDevice().AsSpan().SequenceEqual(expected);
         bool states = d.Pool.FromDevice().AsSpan().SequenceEqual(state);
         r.Check(outputs && states, $"gdn/cuda-vs-aot/{d.Tokens}/strided={strided}/init={init}", $"bitwise output={outputs}, all state slots={states}");
+    }
+
+    // V may be unaligned or share storage with a later output or state write. Compare
+    // both overlap directions and the state pool with a disjoint, dense AOT reference.
+    private static void ValueViews(Library lib, Report r, nint stream, OpEntry aot, OpEntry cuda)
+    {
+        using var d = Make([19, 20, 21, 0, 39, 40, 41, 333], false, 0.2, 82, 11, [0, 1, 2, 3, 4, 5, 6, 7]);
+        var v = d.V!;
+        foreach (var b in new[] { d.Q!, d.K!, v, d.G, d.Beta, d.Slots, d.Cu })
+        {
+            b.ToDevice();
+        }
+
+        // Every run starts with identical bytes in every slot. Initial state is disabled.
+        void Reset()
+        {
+            d.Pool.ToDevice();
+            Cuda.Upload(d.Pool.Device, v.Host, v.Bytes);
+            Cuda.Fill(d.Output.Device, 0xFF, d.Output.Bytes);
+        }
+
+        Reset();
+        var reference = GpuParams(d, false);
+        Execute(lib, aot, reference, stream);
+        var expected = d.Output.FromDevice();
+        var state = d.Pool.FromDevice();
+        const int Shift = 41 * Row * sizeof(ushort);
+        using var shared = new Buf(DType.BF16, v.Elements + (Shift / sizeof(ushort)));
+        foreach (var (name, input, output) in new[]
+        {
+            ("unaligned", shared.Device + sizeof(ushort), d.Output.Device),
+            ("output-after", shared.Device, shared.Device + Shift),
+            ("output-before", shared.Device + Shift, shared.Device),
+            ("state", d.Pool.Device, d.Output.Device),
+        })
+        {
+            Reset();
+            Cuda.Fill(shared.Device, 0xFF, shared.Bytes);
+            Cuda.Upload(input, v.Host, v.Bytes);
+            var p = reference;
+            p.V.Address = input;
+            p.Output.Address = output;
+            Execute(lib, cuda, p, stream);
+            Cuda.Download(d.Output.Host, output, d.Output.Bytes);
+            bool same = d.Output.HostBytes().AsSpan().SequenceEqual(expected) && d.Pool.FromDevice().AsSpan().SequenceEqual(state);
+            r.Check(same, $"gdn/value-views/{name}", "output and all state slots equal the dense AOT reference bitwise");
+        }
     }
 
     // One row of the fused projection is dense despite its stride. Force staging with an unaligned
