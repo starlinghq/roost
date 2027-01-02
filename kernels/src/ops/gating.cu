@@ -49,6 +49,38 @@ __global__ void GatesKernel(const void* a, const void* b, const void* a_log, con
   Store(beta, beta_t, i, Sigmoid(Load(b, b_t, t * b_stride + h)));
 }
 
+#if ROOST_SM == 86
+// A warp owns a whole 128-wide row. The first two levels of the block sum
+// pair columns 64 then 32 apart. Keep the same tree before reducing across lanes.
+__global__ void GatedRmsNorm128(const __nv_bfloat16* input, const __nv_bfloat16* gate, const float* weight,
+                                __nv_bfloat16* output, uint32_t rows, float eps) {
+  const uint32_t row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (row >= rows) {
+    return;
+  }
+  const int lane = threadIdx.x % 32;
+  const int64_t base = static_cast<int64_t>(row) * 128 + lane;
+  float x[4], square[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    x[i] = __bfloat162float(input[base + 32 * i]);
+    square[i] = __fmul_rn(x[i], x[i]);
+  }
+  float sum = (square[0] + square[2]) + (square[1] + square[3]);
+#pragma unroll
+  for (int s = 16; s > 0; s >>= 1) {
+    sum += __shfl_xor_sync(0xffffffffu, sum, s);
+  }
+  const float inv = rsqrtf(sum / 128.0f + eps);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int64_t j = base + 32 * i;
+    const float z = __bfloat162float(gate[j]);
+    output[j] = __float2bfloat16_rn(x[i] * inv * weight[lane + 32 * i] * (z * Sigmoid(z)));
+  }
+}
+#endif
+
 // One block per row; the row's sum of squares is reduced in a fixed order (strided partial sums, then a tree).
 __global__ void GatedRmsNormKernel(const void* input, const void* gate, const void* weight, void* output, uint32_t act,
                                    uint32_t weight_t, int32_t dim, float eps) {
@@ -217,6 +249,17 @@ extern "C" RoostStatus roost_gated_rms_norm_run(RoostContext* ctx, const void* p
       PartialOverlap(p.output, n, p.weight, p.dim) || (p.output.address == p.weight.address)) {
     return Fail(ROOST_STATUS_INVALID_ARGUMENT, "GatedRmsNorm: output may alias input or gate only from the same address");
   }
+#if ROOST_SM == 86
+  // At small row counts the original block per row exposes more parallelism, including the 16-row decode.
+  if (p.rows >= 128 && p.dim == 128 && act == ROOST_DTYPE_BF16 && p.weight.dtype == ROOST_DTYPE_F32) {
+    constexpr uint32_t kWarps = 4;
+    GatedRmsNorm128<<<roost_hybrid::CeilDiv(p.rows, kWarps), kWarps * 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16*>(p.input.address), static_cast<const __nv_bfloat16*>(p.gate.address),
+        static_cast<const float*>(p.weight.address), static_cast<__nv_bfloat16*>(p.output.address), p.rows, p.eps);
+    const cudaError_t err = cudaGetLastError();
+    return err == cudaSuccess ? ROOST_STATUS_OK : roost_hybrid::CudaFail(err);
+  }
+#endif
   uint32_t threads = 32;
   while (threads < p.dim && threads < 1024) {
     threads *= 2;

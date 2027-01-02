@@ -9,14 +9,18 @@ namespace roost_gdn_op::recurrent {
 
 using Bf16 = __nv_bfloat16;
 constexpr int kVectors = 82;  // 32 key, 32 query, 16 value, one decay/beta and one pad to a 32-byte boundary
-// SM86 uses more independent blocks per head and prefetches a longer stretch of tokens.
-// Only the assignment of state columns and the staging depth change. The 16-lane
-// reduction, FP32 rounding points and sequence boundaries are identical.
-constexpr int kSteps = ROOST_SM == 86 ? 8 : 4;
+// On SM86 four lanes own a column. Each lane holds four of the original 16 partial sums,
+// so two reduction levels stay in registers. Other architectures keep the 16-lane layout.
+constexpr int kSteps = ROOST_SM == 86 ? 16 : 4;
 constexpr int kThreads = 128;
-constexpr int kColumns = ROOST_SM == 86 ? 2 : 4;
-static_assert(kDim % (kThreads / 16 * kColumns) == 0);
-constexpr int kBlocks = kDim / (kThreads / 16 * kColumns);
+constexpr int kLanes = ROOST_SM == 86 ? 4 : 16;
+constexpr int kColumns = ROOST_SM == 86 ? 1 : 4;
+constexpr int kParts = 16 / kLanes;
+static_assert(kParts == 1 || kParts == 4);
+constexpr int kRows = kParts * 8;
+constexpr int kBlockColumns = kThreads / kLanes * kColumns;
+static_assert(kDim == kRows * kLanes && kDim % kBlockColumns == 0);
+constexpr int kBlocks = kDim / kBlockColumns;
 
 __device__ __forceinline__ float Norm(const Bf16* ptr) {
   const float a = __bfloat162float(ptr[0]), b = __bfloat162float(ptr[1]);
@@ -38,7 +42,7 @@ __device__ __forceinline__ float Divide(float x, float y) {
 }
 
 // One warp per (token, head). The views can be unaligned and have different row strides. Pack by head
-// in time order, transposing groups of 16 rows so each lane can load its eight scalars as two float4s.
+// in time order. Transpose groups of 16 rows to load eight scalars as two float4s.
 __global__ void Pack(const Bf16* q, const Bf16* k, const Bf16* v, const float* g, const Bf16* beta,
                      float4* packed, uint32_t n, uint32_t qs, uint32_t ks, uint32_t vs, float scale) {
   const uint32_t t = blockIdx.x * (kThreads / 32) + threadIdx.x / 32;
@@ -58,7 +62,15 @@ __global__ void Pack(const Bf16* q, const Bf16* k, const Bf16* v, const float* g
     const int dst = (col % 16) * 4 + (col / 16) % 4 + (col / 64) * 64;
     reinterpret_cast<float*>(row)[dst] = Divide(__bfloat162float(k[col]), nk);
     reinterpret_cast<float*>(row + 32)[dst] = __fmul_rn(Divide(__bfloat162float(q[col]), nq), scale);
-    reinterpret_cast<Bf16*>(row + 64)[col] = v[col];
+  }
+  // An odd stride can leave only some token rows aligned. Check this row before vectorizing.
+  if (ROOST_SM == 86 && (reinterpret_cast<uintptr_t>(v) % alignof(uint2)) == 0) {
+    reinterpret_cast<uint2*>(row + 64)[lane] = reinterpret_cast<const uint2*>(v)[lane];
+  } else {
+#pragma unroll
+    for (int i = lane; i < kDim; i += 32) {
+      reinterpret_cast<Bf16*>(row + 64)[i] = v[i];
+    }
   }
   if (lane == 0) {
     float decay;
@@ -72,16 +84,44 @@ __device__ __forceinline__ float Dot4(float4 x, const float* a) {
   return __fadd_rn(__fmaf_rn(x.x, a[0], __fmul_rn(x.y, a[1])), __fmaf_rn(x.z, a[2], __fmul_rn(x.w, a[3])));
 }
 
-__device__ __forceinline__ float Dot(float4 x, float4 y, const float* a) {
-  float sum = __fadd_rn(Dot4(x, a), Dot4(y, a + 4));
+// Part p in lane l owns rows l + p * kLanes + 16 * i for i in [0, 8).
+// The same mapping indexes the persistent FP32 state and the transposed packed vectors.
+__device__ __forceinline__ int StateRow(int i) {
+  return (i / 8) * kLanes + (i % 8) * 16;
+}
+
+struct Part {
+  float4 lo, hi;
+};
+
+__device__ __forceinline__ float Dot(const Part* x, const float* a) {
+  float sum[kParts];
 #pragma unroll
-  for (int d = 8; d > 0; d >>= 1) {
-    sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, d, 16));
+  for (int p = 0; p < kParts; ++p) {
+    sum[p] = __fadd_rn(Dot4(x[p].lo, a + 8 * p), Dot4(x[p].hi, a + 8 * p + 4));
   }
-  return sum;
+  // Match XOR offsets 8 and 4 locally on SM86. The order matters for FP32 rounding.
+  if constexpr (kParts == 4) {
+    sum[0] = __fadd_rn(__fadd_rn(sum[0], sum[2]), __fadd_rn(sum[1], sum[3]));
+  }
+#pragma unroll
+  for (int d = kLanes / 2; d > 0; d >>= 1) {
+    sum[0] = __fadd_rn(sum[0], __shfl_xor_sync(0xffffffffu, sum[0], d, kLanes));
+  }
+  return sum[0];
 }
 
 __device__ __forceinline__ void Prefetch(float4* dst, const float4* src, int start, int count) {
+  // A full stage needs no per-vector bounds check. A short or empty final copy still
+  // commits one group so wait_prior(1) always waits for the current stage.
+  if (ROOST_SM == 86 && start <= count - kSteps) {
+#pragma unroll
+    for (int i = threadIdx.x; i < kSteps * kVectors; i += kThreads) {
+      __pipeline_memcpy_async(dst + i, src + start * kVectors + i, sizeof(float4));
+    }
+    __pipeline_commit();
+    return;
+  }
 #pragma unroll
   for (int i = threadIdx.x; i < kSteps * kVectors; i += kThreads) {
     if (start + i / kVectors < count) {
@@ -99,20 +139,20 @@ __global__ void Update(const float4* __restrict__ packed, float* __restrict__ po
     return;
   }
   const int count = end - start;
-  const int lane = threadIdx.x % 16;
-  const int col = ((blockIdx.x % kBlocks) * (kThreads / 16) + threadIdx.x / 16) * kColumns;
+  const int lane = threadIdx.x % kLanes;
+  const int col = (blockIdx.x % kBlocks) * kBlockColumns + (threadIdx.x / kLanes) * kColumns;
   const int slot = slots[b];
   if (slot >= pool_size) {
     return;
   }
   const bool live = slot >= 0;
   float* state = pool + (live ? slot * kStateElems : 0) + h * kDim * kDim + lane * kDim + col;
-  float a[kColumns][8];
+  float a[kColumns][kRows];
 #pragma unroll
   for (int j = 0; j < kColumns; ++j) {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      a[j][i] = initial && live ? state[i * 16 * kDim + j] : 0.0f;
+    for (int i = 0; i < kRows; ++i) {
+      a[j][i] = initial && live ? state[StateRow(i) * kDim + j] : 0.0f;
     }
   }
 
@@ -123,25 +163,38 @@ __global__ void Update(const float4* __restrict__ packed, float* __restrict__ po
   auto advance = [&](int base, int side, int step) {
     const int t = base + step;
     const float4* row = stage[side] + step * kVectors;
-    const float4 k0 = row[lane], k1 = row[lane + 16], q0 = row[lane + 32], q1 = row[lane + 48];
-    const float k[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
+    Part key[kParts], query[kParts];
+#pragma unroll
+    for (int p = 0; p < kParts; ++p) {
+      const int i = lane + p * kLanes;
+      key[p] = {row[i], row[i + 16]};
+      query[p] = {row[i + 32], row[i + 48]};
+    }
     const float decay = row[80].x, beta = row[80].y;
+    float y[kColumns];
 #pragma unroll
     for (int j = 0; j < kColumns; ++j) {
       const float value = __bfloat162float(reinterpret_cast<const Bf16*>(row + 64)[col + j]);
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
+      for (int i = 0; i < kRows; ++i) {
         a[j][i] = __fmul_rn(a[j][i], decay);
       }
-      const float delta = __fmul_rn(beta, __fsub_rn(value, Dot(k0, k1, a[j])));
+      const float delta = __fmul_rn(beta, __fsub_rn(value, Dot(key, a[j])));
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        a[j][i] = __fmaf_rn(k[i], delta, a[j][i]);
+      for (int p = 0; p < kParts; ++p) {
+        const auto [lo, hi] = key[p];
+        const float k[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          a[j][8 * p + i] = __fmaf_rn(k[i], delta, a[j][8 * p + i]);
+        }
       }
-      const float y = Dot(q0, q1, a[j]);
-      if (lane == 0) {
-        output[static_cast<uint64_t>(t) * kRow + j] = __float2bfloat16_rn(y);
-      }
+      y[j] = Dot(query, a[j]);
+    }
+    if (lane == 0) {
+      Bf16* out = output + static_cast<uint64_t>(t) * kRow;
+#pragma unroll
+      for (int j = 0; j < kColumns; ++j) out[j] = __float2bfloat16_rn(y[j]);
     }
   };
   // The full stages have no per-token branches. Only a final partial stage needs a bounds check.
@@ -169,8 +222,8 @@ __global__ void Update(const float4* __restrict__ packed, float* __restrict__ po
 #pragma unroll
     for (int j = 0; j < kColumns; ++j) {
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        state[i * 16 * kDim + j] = a[j][i];
+      for (int i = 0; i < kRows; ++i) {
+        state[StateRow(i) * kDim + j] = a[j][i];
       }
     }
   }

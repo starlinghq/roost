@@ -81,6 +81,7 @@ public sealed unsafe class EagerWorker : IDisposable
     private readonly WorkerStreams _streams;
     private readonly CudaOpsSession _session;
     private readonly EagerLayout _layout;
+    private readonly EagerLayout? _singleTokenLayout;
     private readonly DeviceBuffer _arena;
     private readonly DeviceBuffer _planRegion;
     private readonly PinnedBuffer _planHost;
@@ -103,10 +104,8 @@ public sealed unsafe class EagerWorker : IDisposable
         ArgumentNullException.ThrowIfNull(manifest);
         _model = model;
         _options = options;
-        CudaLibraryResolver.Install(manifest.CudaMajor);
-        Sm = CudaCheck.ComputeCapability(options.Device);
-        string file = KernelLibraryNames.Find(Sm, [options.KernelDirectory], KernelLibraryNames.Current())
-            ?? throw new ProfileUnsupportedException(OpId.None, Sm, $"no kernel library for SM {Sm} in {options.KernelDirectory}");
+        DeviceInfo = CudaDeviceInfo.Detect(options.Device, manifest);
+        string file = DeviceInfo.FindLibrary(options.KernelDirectory);
         _library = KernelLibrary.Load(file, new KernelLoadOptions(manifest, Sm, options.AllowUntested));
         _allocator = new DeviceAllocator(options.Device, options.BudgetBytes);
         _allocator.Select();
@@ -119,6 +118,18 @@ public sealed unsafe class EagerWorker : IDisposable
             UseChunkedGdnPrefill = options.ChunkedGdnEnabled,
         };
         _layout = model.Layout(options.MaxTokens, options.MaxSequences, options.MaxKvBlocks);
+        if (model is IFixedDecodeModel && Sm == 86 && !options.ChunkedGdnEnabled &&
+            options.MaxSequences == 1 && options.MaxTokens > 1)
+        {
+            // The one-token layout uses the same allocations and full KV capacity. Its plan
+            // omits the unused prefill rows, and its activation offsets remain fixed on replay.
+            var single = model.Layout(1, 1, options.MaxKvBlocks);
+            if (single.PlanBytes <= _layout.PlanBytes && single.ArenaBytes <= _layout.ArenaBytes && single.MaxSelected >= 1)
+            {
+                _singleTokenLayout = single;
+            }
+        }
+
         Limits = new PlanLimits(
             options.MaxTokens,
             options.MaxSequences,
@@ -168,8 +179,11 @@ public sealed unsafe class EagerWorker : IDisposable
         }
     }
 
+    /// <summary>The device and CUDA versions detected before kernel selection.</summary>
+    public CudaDeviceInfo DeviceInfo { get; }
+
     /// <summary>The device's SM.</summary>
-    public int Sm { get; }
+    public int Sm => DeviceInfo.Sm;
 
     /// <summary>The output of the most recent step (diagnostics: the executor path returns only the C2 result).</summary>
     public EagerStepOutput? LastOutput { get; private set; }
@@ -235,10 +249,13 @@ public sealed unsafe class EagerWorker : IDisposable
         using var bound = _session.Bind();
         var clock = Stopwatch.StartNew();
 
+        bool singleToken = _singleTokenLayout is not null && typeof(TOps) == typeof(CudaOps) &&
+            plan.Sequences.Length == 1 && plan.TokenIds.Length == 1 && selected == 1;
+        var layout = singleToken ? _singleTokenLayout! : _layout;
         // Plan copy: host mirror, then the copy stream.
-        var host = new Span<byte>((void*)_planHost.Address, checked((int)_layout.PlanBytes));
-        PlanRegionWriter.Fill(host, _layout, plan, _model.BlockSize);
-        CudaCheck.Runtime(CudaRuntime.cudaMemcpyAsync((void*)_planRegion.Address, (void*)_planHost.Address, (nuint)_layout.PlanBytes, CudaRuntime.cudaMemcpyHostToDevice, _streams.Copy), "cudaMemcpyAsync(plan)");
+        var host = new Span<byte>((void*)_planHost.Address, checked((int)layout.PlanBytes));
+        PlanRegionWriter.Fill(host, layout, plan, _model.BlockSize);
+        CudaCheck.Runtime(CudaRuntime.cudaMemcpyAsync((void*)_planRegion.Address, (void*)_planHost.Address, (nuint)layout.PlanBytes, CudaRuntime.cudaMemcpyHostToDevice, _streams.Copy), "cudaMemcpyAsync(plan)");
         _streams.ComputeWaitsForCopy();
         ulong uploadNs = Ns(clock);
 
@@ -261,18 +278,18 @@ public sealed unsafe class EagerWorker : IDisposable
         }
 
         var input = new EagerForward(
-            _arena.Span(DType.U8, _layout.ArenaBytes),
-            _planRegion.Span(DType.U8, _layout.PlanBytes),
+            _arena.Span(DType.U8, layout.ArenaBytes),
+            _planRegion.Span(DType.U8, layout.PlanBytes),
             _weights,
             _state,
-            _options.MaxTokens,
+            singleToken ? 1 : _options.MaxTokens,
             _options.MaxSequences,
             _options.MaxKvBlocks,
             plan.TokenIds.Length,
             selected,
             plan.Sequences.Length,
             plan.KvBlocks);
-        _session.SetStepTables(_planRegion.Address, _planHost.Address, _layout.PlanBytes);
+        _session.SetStepTables(_planRegion.Address, _planHost.Address, layout.PlanBytes);
         clock.Restart();
         if (typeof(TOps) == typeof(CudaOps) && _model is IFixedDecodeModel fixedModel && Sm == 86 &&
             !_session.UseChunkedGdnPrefill && input.MaxSequences == 1 && input.Sequences == 1 &&

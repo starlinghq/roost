@@ -6,7 +6,8 @@
 // error grows with the position (see Rope below), and C1's slot_mapping CacheWrite and block-pair CacheCopy do not match
 // FlashInfer's append API (S2).
 //
-// Every call is a single kernel launch on the caller's stream: no allocation, no synchronisation, no workspace.
+// All kernels run on the caller's stream without allocation or synchronisation. Large single-row Argmax
+// can use a second launch with caller-supplied scratch. Other paths require no workspace.
 // A device-side bound that cannot be reported (an out-of-range token id, slot or block pair) makes the kernel skip or
 // zero that item instead of reading or writing outside its buffer: a bad id never becomes a fault.
 
@@ -209,6 +210,36 @@ __global__ void RopeKernel(T* q, T* k, const int32_t* positions, uint32_t tokens
   }
 }
 
+// Each head owns a warp for one token with 32 NeoX pairs. Retain the same FP64
+// frequency and range reduction as RopeKernel for positions beyond the training window.
+template <typename T>
+__global__ void RotateHead(T* q, T* k, const int32_t* positions, double theta) {
+  const int i = threadIdx.x;
+  T* x = blockIdx.x < 8 ? q + blockIdx.x * 256 : k + (blockIdx.x - 8) * 256;
+  const float x1 = RopeLoad(x + i), x2 = RopeLoad(x + i + 32);
+  constexpr double kTwoPi = 6.283185307179586476925286766559;
+  const double freq = pow(theta, -2.0 * i / 64);
+  double angle = static_cast<double>(positions[0]) * freq;
+  angle -= kTwoPi * rint(angle / kTwoPi);
+  float s, c;
+  sincosf(static_cast<float>(angle), &s, &c);
+  // Match the rounding of both products added to the fused terms in RopeKernel on SM86.
+  RopeStore(x + i, __fmaf_rn(x1, c, -__fmul_rn(x2, s)));
+  RopeStore(x + i + 32, __fmaf_rn(x1, s, __fmul_rn(x2, c)));
+}
+
+// The general kernel handles aliased views in its original head order.
+bool SeparateRopeViews(const RoostRopeParams& p) {
+  auto separate = [](const void* a, uintptr_t a_bytes, const void* b, uintptr_t b_bytes) {
+    const auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
+    return x < y ? y - x >= a_bytes : x - y >= b_bytes;
+  };
+  const uintptr_t q_bytes = p.q_heads * p.head_dim * 2, k_bytes = p.kv_heads * p.head_dim * 2;
+  return separate(p.q.address, q_bytes, p.k.address, k_bytes) &&
+         separate(p.q.address, q_bytes, p.positions.address, sizeof(int32_t)) &&
+         separate(p.k.address, k_bytes, p.positions.address, sizeof(int32_t));
+}
+
 RoostStatus RopeRun(RoostContext*, const void* params, const RoostWorkspace*, void* stream) {
   constexpr char kOp[] = "Rope";
   if (auto s = CheckHeader(params, sizeof(RoostRopeParams), kOp)) return s;
@@ -244,6 +275,13 @@ RoostStatus RopeRun(RoostContext*, const void* params, const RoostWorkspace*, vo
       if (auto s = CheckSpan(p.positions, ROOST_DTYPE_I32, p.tokens, kOp, "positions")) return s;
       if (!Aligned(p.q.address, 2) || !Aligned(p.k.address, 2)) {
         return Fail(ROOST_STATUS_INVALID_ARGUMENT, "Rope: q and k must be 2-byte aligned");
+      }
+      if (ROOST_SM == 86 && p.tokens == 1 && p.q_heads == 8 && p.kv_heads == 2 && p.head_dim == 256 &&
+          rot == 64 && p.interleaved == 0 && p.kind == ROOST_ROPE_DEFAULT && SeparateRopeViews(p)) {
+        RotateHead<T><<<10, 32, 0, ToStream(stream)>>>(
+            static_cast<T*>(p.q.address), static_cast<T*>(p.k.address),
+            static_cast<const int32_t*>(p.positions.address), static_cast<double>(p.theta));
+        return FromCuda(cudaGetLastError());
       }
       const uint32_t blocks = (p.tokens + kRopeTokensPerBlock - 1) / kRopeTokensPerBlock;
       RopeKernel<T><<<blocks, 128, 0, ToStream(stream)>>>(
@@ -524,7 +562,46 @@ __global__ void ArgmaxKernel(const float* logits, int32_t* ids, uint32_t vocab, 
   }
 }
 
-RoostStatus ArgmaxRun(const void* params, void* stream) {
+// A single long row leaves most of SM86 idle with one block. Reduce independent stripes
+// into an optional 1 KiB workspace, then reduce their winners in a single warp.
+constexpr int kPartialThreads = 256;
+constexpr int kParts = 128;
+
+__global__ void PartialArgmax(const float* logits, uint32_t vocab, Winner* result) {
+  __shared__ Winner partial[8];
+  Winner best{-CUDART_INF_F, INT_MAX};
+#pragma unroll 4
+  for (uint32_t i = blockIdx.x * kPartialThreads + threadIdx.x; i < vocab; i += kPartialThreads * kParts) {
+    best.Consider(logits[i], static_cast<int>(i));
+  }
+  best.ReduceWarp();
+  if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = best;
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    best = threadIdx.x < 8 ? partial[threadIdx.x] : Winner{-CUDART_INF_F, INT_MAX};
+    best.ReduceWarp();
+    if (threadIdx.x == 0) result[blockIdx.x] = best;
+  }
+}
+
+__global__ void FinishArgmax(const Winner* partial, int32_t* ids) {
+  Winner best = partial[threadIdx.x];
+#pragma unroll
+  for (int i = 32; i < kParts; i += 32) {
+    const Winner w = partial[threadIdx.x + i];
+    best.Consider(w.value, w.index);
+  }
+  best.ReduceWarp();
+  if (threadIdx.x == 0) ids[0] = best.index == INT_MAX ? 0 : best.index;
+}
+
+constexpr uint64_t kPartialBytes = kParts * sizeof(Winner);
+
+bool UsePartials(const RoostArgmaxParams& p) {
+  return ROOST_SM == 86 && p.rows == 1 && p.vocab >= 65536;
+}
+
+RoostStatus ArgmaxRun(const void* params, const RoostWorkspace* ws, void* stream) {
   constexpr char kOp[] = "Argmax";
   if (auto s = CheckHeader(params, sizeof(RoostArgmaxParams), kOp)) return s;
   const auto& p = *static_cast<const RoostArgmaxParams*>(params);
@@ -541,6 +618,15 @@ RoostStatus ArgmaxRun(const void* params, void* stream) {
     if (!Aligned(p.logits.address, 4) || !Aligned(p.ids.address, 4)) {
       return Fail(ROOST_STATUS_INVALID_ARGUMENT, "Argmax: logits and ids must be 4-byte aligned");
     }
+    if (UsePartials(p) && ws != nullptr && ws->device != nullptr && ws->device_bytes >= kPartialBytes &&
+        Aligned(ws->device, alignof(Winner))) {
+      auto* partial = static_cast<Winner*>(ws->device);
+      PartialArgmax<<<kParts, kPartialThreads, 0, ToStream(stream)>>>(
+          static_cast<const float*>(p.logits.address), p.vocab, partial);
+      if (auto status = FromCuda(cudaGetLastError())) return status;
+      FinishArgmax<<<1, 32, 0, ToStream(stream)>>>(partial, static_cast<int32_t*>(p.ids.address));
+      return FromCuda(cudaGetLastError());
+    }
     ArgmaxKernel<<<p.rows, kArgmaxThreads, 0, ToStream(stream)>>>(
         static_cast<const float*>(p.logits.address), static_cast<int32_t*>(p.ids.address), p.vocab, stride);
     return FromCuda(cudaGetLastError());
@@ -550,8 +636,19 @@ RoostStatus ArgmaxRun(const void* params, void* stream) {
 }  // namespace roost_m0
 
 extern "C" {
-RoostStatus roost_argmax_run(RoostContext*, const void* p, const RoostWorkspace*, void* s) {
-  return roost_m0::ArgmaxRun(p, s);
+RoostStatus roost_argmax_workspace(RoostContext*, const void* params, RoostWorkspaceSizes* sizes) {
+  using namespace roost_m0;
+  if (auto s = CheckHeader(params, sizeof(RoostArgmaxParams), "Argmax")) return s;
+  if (sizes == nullptr) return Fail(ROOST_STATUS_INVALID_ARGUMENT, "Argmax: sizes is NULL");
+  const auto& p = *static_cast<const RoostArgmaxParams*>(params);
+  sizes->device_bytes = UsePartials(p) ? kPartialBytes : 0;
+  sizes->device_alignment = alignof(Winner);
+  sizes->pinned_host_bytes = 0;
+  sizes->plan_bytes = 0;
+  return ROOST_STATUS_OK;
+}
+RoostStatus roost_argmax_run(RoostContext*, const void* p, const RoostWorkspace* w, void* s) {
+  return roost_m0::ArgmaxRun(p, w, s);
 }
 RoostStatus roost_rms_norm_run(RoostContext* c, const void* p, const RoostWorkspace* w, void* s) {
   return roost_m0::RmsNormRun(c, p, w, s);

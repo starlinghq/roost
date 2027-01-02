@@ -135,6 +135,19 @@ QKVLayout Layout(uint32_t kv_layout) {
 
 cudaStream_t ToStream(void* s) { return static_cast<cudaStream_t>(s); }
 
+// A causal tile near the end of the prompt reads more KV pages. Schedule those tiles first
+// so the last wave has short rows. With one request and no KV splits, all request and KV
+// tile indices are zero. Only the query tile order changes, never the reduction within a row.
+__global__ void ReverseQueryTiles(IdT* indices, uint32_t count) {
+  const uint32_t left = blockIdx.x * blockDim.x + threadIdx.x;
+  if (left < count / 2) {
+    const uint32_t right = count - 1 - left;
+    const IdT tile = indices[left];
+    indices[left] = indices[right];
+    indices[right] = tile;
+  }
+}
+
 // Prefill tile heights FlashInfer's planner may choose for head_dim 256 (it never returns 128 here).
 template <typename F>
 cudaError_t DispatchCtaTileQ(int64_t cta_tile_q, F&& f) {
@@ -240,6 +253,16 @@ extern "C" RoostStatus roost_paged_attention_plan(RoostContext*, const void* par
                             p.q_heads, p.kv_heads, kHeadDim, kHeadDim, p.page_size, false, sizeof(DT), p.window_left,
                             /*fixed_split_size=*/-1, /*disable_split_kv=*/false, /*num_colocated_ctas=*/0,
                             /*uniform_q_len=*/0, ToStream(stream), sizeof(DT));
+      if (st == cudaSuccess && ROOST_SM == 86 && p.batch == 1 && p.causal && !rec.prefill.split_kv &&
+          rec.prefill.padded_batch_size >= 64) {
+        // PrefillPlan already enqueued the host-to-device copy. Order the swaps after it
+        // on the same stream and leave its pinned staging buffer untouched.
+        auto* tiles = GetPtrFromBaseOffset<IdT>(int_buffer, rec.prefill.qo_tile_indices_offset);
+        const auto count = static_cast<uint32_t>(rec.prefill.padded_batch_size);
+        constexpr uint32_t threads = 128;
+        ReverseQueryTiles<<<(count / 2 + threads - 1) / threads, threads, 0, ToStream(stream)>>>(tiles, count);
+        st = cudaGetLastError();
+      }
     }
     if (st != cudaSuccess) {
       return Fail(ROOST_STATUS_CUDA_ERROR, cudaGetErrorString(st));

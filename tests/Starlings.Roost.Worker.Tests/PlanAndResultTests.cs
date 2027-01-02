@@ -45,6 +45,25 @@ public sealed class PlanAndResultTests
     }
 
     [Fact]
+    public void SingleTokenLayoutKeepsEveryPageOfALongContext()
+    {
+        const int Pages = 1025;
+        int[] blocks = Enumerable.Range(0, Pages).Reverse().ToArray();
+        var limits = Limits with { MaxTokens = 1, MaxSequences = 1, MaxSelected = 1, MaxKvBlocks = Pages, AttentionBlocks = Pages };
+        var plan = StepPlanReader.Parse(PlanWriter.Write(1, 2, new TestSequence(1, [11], 16384, blocks, 0)), limits);
+        var layout = Model.Layout(1, 1, Pages);
+        var region = new byte[layout.PlanBytes];
+        PlanRegionWriter.Fill(region, layout, plan, 16);
+
+        Assert.True(layout.PlanBytes < Model.Layout(16384, 1, Pages).PlanBytes);
+        Assert.Equal(16384, I32(region, layout, "Positions", 0));
+        Assert.Equal(Pages, I32(region, layout, "KvIndptr", 1));
+        Assert.Equal(blocks, Enumerable.Range(0, Pages).Select(i => I32(region, layout, "KvIndices", i)));
+        Assert.Equal(1, I32(region, layout, "KvLastPageLength", 0));
+        Assert.Equal(0L, I64(region, layout, "SlotMapping", 0));
+    }
+
+    [Fact]
     public void SelectsOnlyTheRowsOfSequencesThatSample()
     {
         var plan = StepPlanReader.Parse(

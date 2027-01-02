@@ -50,7 +50,12 @@ internal static unsafe class GdnCases
             CompareRecurrent(lib, r, stream, x, cuda, [1], strided: false, init: false, scale: 0.125f);
             // Exercise the stage boundary and both sides of the buffer swap with nonzero offsets.
             CompareRecurrent(lib, r, stream, x, cuda, [7, 8, 9, 0, 15, 16, 17], strided: true, init: true, scale: 0);
+            CompareRecurrent(lib, r, stream, x, cuda, [8, 9, 10, 0, 17, 18, 19], strided: true, init: false, scale: 0.125f);
+            CompareRecurrent(lib, r, stream, x, cuda, [26, 27, 28, 35, 36, 37], strided: false, init: true, scale: 0, oddValueStride: true);
             CompareRecurrent(lib, r, stream, x, cuda, [31, 32, 33], strided: false, init: false, scale: 0.125f);
+            // Check both shared buffers after reuse, including a partial final stage and an empty sequence.
+            CompareRecurrent(lib, r, stream, x, cuda, [47, 48, 49, 0, 63, 64, 65], strided: true, init: true, scale: 0.125f);
+            CompareRecurrent(lib, r, stream, x, cuda, [15, 16, 17, 31, 32, 33], strided: false, init: false, scale: 0, oddValueStride: true);
             CompareRecurrent(lib, r, stream, x, cuda, [4097], strided: true, init: true, scale: 0);
             CompareRecurrent(lib, r, stream, x, cuda, [3, 4, 0, 5, 64, 513], strided: false, init: false, scale: 0.125f);
             Case(lib, r, stream, cuda, "cuda/packed, strided, strong decay", [17, 0, 64, 1], strided: true, init: true, decay: 2.5, seed: 35);
@@ -102,7 +107,7 @@ internal static unsafe class GdnCases
     }
 
     // A small state error can change later greedy outputs even when the current BF16 output rounds identically.
-    private static void CompareRecurrent(Library lib, Report r, nint stream, OpEntry aot, OpEntry cuda, int[] lens, bool strided, bool init, float scale)
+    private static void CompareRecurrent(Library lib, Report r, nint stream, OpEntry aot, OpEntry cuda, int[] lens, bool strided, bool init, float scale, bool oddValueStride = false)
     {
         using var d = Make(lens, strided, 0.2, 73, 11);
         foreach (var b in new[] { d.Fused, d.Q, d.K, d.V, d.G, d.Beta, d.Slots, d.Cu })
@@ -118,6 +123,20 @@ internal static unsafe class GdnCases
         var state = d.Pool.FromDevice();
         d.Pool.ToDevice();
         Cuda.Fill(d.Output.Device, 0xFF, d.Output.Bytes);
+        // With an odd stride, only every fourth BF16 value row is aligned for an eight-byte load.
+        // Leave the last row unpadded and compare with the dense reference above.
+        using var padded = oddValueStride ? new Buf(DType.BF16, (d.Tokens * (Row + 1)) - 1) : null;
+        if (padded is not null)
+        {
+            for (int t = 0; t < d.Tokens; t++)
+            {
+                Cuda.Upload(padded.Device + (t * (Row + 1) * sizeof(ushort)), d.V!.Host + (t * Row * sizeof(ushort)), Row * sizeof(ushort));
+            }
+
+            p.V = padded.DevSpan();
+            p.VStride = Row + 1;
+        }
+
         Execute(lib, cuda, p, stream);
         bool outputs = d.Output.FromDevice().AsSpan().SequenceEqual(expected);
         bool states = d.Pool.FromDevice().AsSpan().SequenceEqual(state);

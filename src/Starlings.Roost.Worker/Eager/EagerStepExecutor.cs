@@ -58,6 +58,9 @@ public sealed class EagerStepExecutor : IStepExecutor
     /// <summary>The worker, after <see cref="OpenDevice"/> succeeded (diagnostics and tests).</summary>
     public EagerWorker? Worker => _worker;
 
+    /// <summary>Local diagnostic for the last rejected device open. The C8 handshake carries only the status.</summary>
+    public string? DeviceOpenError { get; private set; }
+
     /// <inheritdoc/>
     public WorkerIdentity Identity => new(
         KernelAbi.Version,
@@ -68,6 +71,7 @@ public sealed class EagerStepExecutor : IStepExecutor
     /// <remarks>The device identity is a digest of the PCI bus id: the CUDA bindings carry no device UUID call yet.</remarks>
     public unsafe HandshakeReject OpenDevice(int deviceOrdinal, Span<byte> deviceUuid)
     {
+        DeviceOpenError = null;
         try
         {
             _worker = new EagerWorker(_model, _options with { Device = deviceOrdinal }, _manifest);
@@ -81,8 +85,10 @@ public sealed class EagerStepExecutor : IStepExecutor
             SHA256.HashData(bus.AsSpan(0, Array.IndexOf(bus, (byte)0)))[..Math.Min(16, deviceUuid.Length)].CopyTo(deviceUuid);
             return HandshakeReject.None;
         }
-        catch (Exception e) when (e is CudaException or KernelLoadException or DeviceMemoryException or DllNotFoundException)
+        catch (Exception e) when (e is CudaException or KernelLoadException or DeviceMemoryException
+            or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
+            DeviceOpenError = e.Message;
             _worker?.Dispose();
             _worker = null;
             return HandshakeReject.Device;
