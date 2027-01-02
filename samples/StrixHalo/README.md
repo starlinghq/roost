@@ -45,11 +45,29 @@ Check the HTTP status first. On success, parse `choices[0].message.content` as J
 
 | Status | Meaning |
 | --- | --- |
-| 400 | Invalid request or unsupported schema. Check the message, stream options and schema keywords. |
+| 400 | Invalid request or unsupported schema. Check `error.schema_path` and `error.keyword` for schema errors. |
 | 422 `incomplete_output` | Generation ended early. Reduce context or allow more output, especially with thinking enabled. |
-| 422 `invalid_output` | The reply failed validation. Simplify the task or clarify the requested structure. |
+| 422 `invalid_output` | Check `error.output_path`, `error.keyword` and `error.attempts`. Failed generations are withheld. |
 
-The Strix sample accepts a named schema of up to 16,384 characters with at most 12 levels below the root. Give each node one `type`. Supported types are object (properties, required, boolean additionalProperties), array (items, minItems, maxItems), string, integer (signed 64-bit literal), number (finite double range), boolean and null. Scalar enum lists of up to 128 values and title and description annotations are supported. Other keywords, including references and patterns, are rejected. Validation applies regardless of the optional strict flag. The schema and format reminder count toward the context budget.
+With a named schema, `strict:true` and an explicit `max_tokens` or `max_completion_tokens`, the server may regenerate one complete but invalid text reply. It adds a format reminder and the failed rule, discards the previous answer and uses only the remaining completion tokens. It skips regeneration if fewer than 16 tokens remain after reserving context for the reminder. The extra prompt can increase latency. Successful retries report `usage.validation_retries: 1` and include both attempts in token totals. Omit `strict` or set it to false for a single attempt with identical validation. Truncation, upstream errors and `json_object` requests never trigger regeneration.
+
+Paths are JSON Pointers relative to the schema or the generated value. An empty path denotes the root. For example, `/changes/2/line` with `minimum` identifies the third change's line number. Undeclared properties are reported at the parent object so generated keys and values stay private.
+
+### Supported schema subset
+
+| Scope | Constraints |
+| --- | --- |
+| Types | `object`, `array`, `string`, `integer` (signed 64-bit literal), `number` (finite double range), `boolean`, `null`. A two-type array can pair one type with null. |
+| Objects | `properties`, `required`, boolean or schema-valued `additionalProperties`, `minProperties`, `maxProperties` |
+| Arrays | Boolean or schema-valued `items`, `prefixItems`, `minItems`, `maxItems`, `uniqueItems` |
+| Strings and numbers | `minLength` and `maxLength` count Unicode scalar values. Numeric bounds include `minimum`, `maximum`, `exclusiveMinimum` and `exclusiveMaximum`. Comparisons use the decimal digits and a signed 32-bit exponent. |
+| Alternatives and constants | `anyOf`, scalar `const` and scalar `enum`. Give type-specific rules an explicit type. A reference, union, enum or constant can stand alone. |
+| Reuse | Root `$defs` with nonrecursive `$ref` of the form `#/$defs/Name`. Names use ASCII letters, digits, dot, underscore and hyphen. No external resolution. |
+| Annotations | `title`, `description`, `default`. The server never fills missing values from defaults. |
+
+Use `const` for known IDs or fixed strings, and `enum` for allowed choices. For ordered records, use `prefixItems` with a constant ID per entry, set `minItems` to the required count and use `items:false` to reject a tail. This enforces the IDs and their order. Independently verify the remaining field values against their source.
+
+The host rejects unsupported keywords such as `pattern`, remote references and recursive definitions. The limits are 16,384 UTF-16 code units for the schema, 12 levels below the root, 2,048 schema visits including expanded references and 128 entries per enum, prefix or alternative list. Validation of a generated value stops after 131,072 visits. The schema and formatting instructions share the model's context budget.
 
 With `stream:true`, structured requests wait for validation, then return one complete message delta, a finish delta, optional usage and `[DONE]`. Token counts cover the raw generation. Time from first to last chunk cannot measure decode speed in this mode. Plain chat continues to stream incrementally. A final standalone instruction such as “No Markdown.” adds a short reminder to the template. Only explicit JSON modes enforce an output format.
 

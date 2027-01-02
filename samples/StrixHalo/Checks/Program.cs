@@ -51,6 +51,7 @@ Require(JsonNode.Parse(events[0][6..])!["choices"]![0]!["delta"]!["content"]!.Ge
 Require(JsonNode.Parse(events[1][6..])!["choices"]![0]!["finish_reason"]!.GetValue<string>() == "stop");
 Require(JsonNode.Parse(events[2][6..])!["usage"]!["completion_tokens"]!.GetValue<int>() == 47);
 Console.WriteLine("PASS structured chat checks");
+await SchemaChecks.RunAsync();
 
 static void Require(bool condition)
 {
