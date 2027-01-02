@@ -1,63 +1,86 @@
 # Roost
 
-Roost is a C# LLM serving engine for NVIDIA GPUs, built to be a whole replacement for vLLM. It serves the [Starling](https://github.com/starlinghq/starling) model library behind an OpenAI-compatible API, or inside a .NET application through `IChatClient`. There is no Python or libtorch at runtime.
+Roost is a C# inference engine for running language models behind an OpenAI-compatible API or inside a .NET application through `IChatClient`. It uses [Starling](https://github.com/starlinghq/starling) packages and runs each GPU worker in a separate process. The serving path requires neither Python nor libtorch.
 
-> **Pre-release.** Nothing is published, and no capability is `supported` yet. Roost is not ready for production or for general use. See [Status](#status).
+**Pre-release.** The GPU paths below are experimental. No profile has passed the protected fidelity gates for `supported` status. Build from source and check the requirements for your hardware.
 
-## Why Roost
+| I want to… | Start here |
+| --- | --- |
+| Run a local text server on AMD Strix Halo | [Strix Halo setup and first request](samples/StrixHalo/README.md) |
+| Try a .NET chat client on NVIDIA | [ChatConsole](samples/ChatConsole) and [CUDA kernel build](kernels/README.md) |
+| Build the main server or its container | [Deployment guide](deploy/README.md) |
+| Contribute without a GPU | [Build and test on CPU](#building) |
 
-- **.NET from the API down to the step loop.** The scheduler, KV cache and server are C#, and the `roost` server and GPU worker compile with Native AOT. Kernels are CUDA C++ behind a versioned C ABI, with Rust for a few host-side native libraries.
-- **A GPU fault stays in its worker.** Each GPU is driven by its own worker process, so a sticky CUDA fault never takes down the host or the application that embeds Roost.
-- **Hybrid models are first-class.** The first model is Qwen3.5-0.8B, which mixes full-attention and Gated DeltaNet layers and keeps two kinds of state.
-- **Evidence before numbers.** Every served profile must pass Roost's fidelity gates, in `evidence/`, before any throughput figure is published.
-- **An explicit status for everything.** Each capability is `supported`, `experimental`, `untested` or `unsupported`. Missing never means supported.
+## AMD Strix Halo
 
-Speed targets are listed in the [charter](.github/CHARTER.md#targets). They are targets, not claims: each is published only when the scorecard measures it against a pinned vLLM release.
+The [Strix Halo sample](samples/StrixHalo/README.md) runs **Qwen4-35B-A3B** on a Radeon 8060S (`gfx1151`). It serves one text sequence at a time with **16,384 tokens shared between the prompt, reasoning and answer**. The Linux worker compiles [HIP kernels](kernels/rocm) at startup using HIPRTC. It keeps packed HT4 weights on the APU.
+
+### Start the server
+
+Use Linux with one visible Radeon 8060S, the [pinned .NET SDK](global.json), HIP and HIPRTC 7. Supply the [exact model, n-gram table and tokenizer](src/Starlings.Roost.Worker.Rocm/Qwen4Assets.cs) in a read-only model directory. The worker verifies the assets at startup. The optional draft model needs its own pinned sidecar.
+
+1. Follow the [build and launch instructions](samples/StrixHalo/README.md) from the repository root. Start with the default settings to establish a reference.
+2. Keep the listener on loopback. The sample has no authentication. Use an authenticated gateway for remote access.
+3. In a second shell, check the available models and send a request.
+
+```bash
+curl -fsS http://127.0.0.1:18742/v1/models
+curl -fsS http://127.0.0.1:18742/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "qwen4-35b-a3b-abliterated",
+    "messages": [{"role": "user", "content": "What is 23 + 19?"}],
+    "temperature": 0,
+    "max_tokens": 128
+  }'
+```
+
+The sample supports streaming and off or low reasoning. Set `chat_template_kwargs.enable_thinking` to `true` for low reasoning and leave room for the visible answer. Vision, tool calls and prompt prefix reuse are unavailable in this profile.
+
+### Tune generation and long prompts
+
+The [HT4 kernels](src/Starlings.Roost.Worker.Rocm/HT4.md) pair packed words so each thread computes both halves of an output row. Verification shares decoded weights across candidate tokens and groups routes that select the same expert. The worker replays accepted recurrent updates after a speculative mismatch.
+
+These options are independent of the CUDA worker. Set them in the host and worker environment **before launch**. The [sample guide](samples/StrixHalo/README.md#optional-speculation) covers prerequisites and verification commands.
+
+| Setting | Effect |
+| --- | --- |
+| `ROOST_STRIX_MTP=1` | With the draft sidecar, propose up to six tokens per greedy step. The target checks the proposals and determines every emitted token. |
+| `ROOST_STRIX_SAMPLE_MTP=1` | With MTP enabled, verify sampled requests too. The host samples from full target distributions. |
+| `ROOST_STRIX_DRAFT_VOCAB=indexed-98304` | With MTP enabled, screen 98,304 draft IDs and rerank 768 candidates. Reserve another 408 MiB. The target still scores the full vocabulary. |
+| `ROOST_STRIX_WMMA=long` | Use matrix instructions for prompts starting with a full 512-token chunk. Reduced input precision can change model output. |
+
+Use the [hardware harness](src/Starlings.Roost.Worker.Rocm/QWEN4.md) to compare generated IDs and replay verified distributions against serial decoding. When comparing builds, time generation separately from the first token. Include long prompts and check answer correctness as well as speed.
+
+### Load multiple LoRA adapters
+
+The [resident adapter catalog](samples/StrixHalo/README.md#resident-adapters) maps model IDs to individual PEFT adapters or ordered stacks. Pass its read-only directory as the fourth argument to the sample. Select an alias with the request's `model` field, or use the base ID for unmodified output. Restart to replace the catalog.
+
+The worker loads each adapter once. The target applies the selected deltas during verification and the drafter uses its original weights. Plain dense LoRA supports attention, shared expert and vocabulary projections. Routed expert stacks and DoRA are unsupported. Use `--check-adapters` to validate the catalog and estimate expanded factor memory before reserving the GPU.
+
+## NVIDIA CUDA
+
+The CUDA path uses a versioned C ABI, a Native AOT worker and a C# scheduler. The eager worker has run Qwen3.5-0.8B greedy decoding and chat on an RTX 3090 (SM 86) and RTX 4060 Ti (SM 89). See [the packaged worker checks](https://github.com/starlinghq/roost/issues/155) for the locally built ABI 1.3 libraries used in those tests.
+
+The [kernel build guide](kernels/README.md) covers the CUDA toolkit and GPU-specific builds. The [console sample](samples/ChatConsole) also needs the locked checkpoint and a local package feed. Check the [capability table](docs/capabilities.md) for the scope of the NVIDIA evidence. GPU-specific results apply only to the tested profile.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  subgraph host["Host process (.NET)"]
-    api["OpenAI-compatible server<br>or IChatClient"] --> engine["Engine<br>scheduler, KV cache, planner"]
-  end
-  subgraph worker["One worker process per GPU (.NET Native AOT)"]
-    step["Step executor"] --> kernels["Kernel library<br>CUDA C++ behind a C ABI"]
-  end
-  engine -- "step plans over shared memory" --> step
-  kernels --> gpu["NVIDIA GPU"]
+  A["Server or .NET client"] --> B["Host engine and scheduler"]
+  B -->|"Shared memory"| C["CUDA worker"]
+  C --> D["NVIDIA GPU"]
+  E["Strix Halo HTTP sample"] --> F["Host sampler and transport"]
+  F -->|"Shared memory"| G["ROCm worker"]
+  G --> H["Radeon 8060S"]
 ```
 
-[Starling](https://github.com/starlinghq/starling) works out the models. Roost runs on top of it and consumes Starling's published NuGet packages, pinned exactly, and nothing else (build plan section 2.2). ONNX Runtime may appear in host packages, for Starling's pooling models, and never in the worker, which pins its own CUDA runtime and allocator.
-
-## Status
-
-The road to a full replacement runs through seven gates, M0 to M6, with ROCm after them as M7. Roost is working toward the first. On `main` today:
-
-| Area | State |
-| --- | --- |
-| Qwen3.5-0.8B greedy decode and `IChatClient` chat on the eager worker | Ran on an RTX 3090 (SM 86) and an RTX 4060 Ti (SM 89) in October, with committed evidence |
-| Server routes, async scheduling, sampling, tool-call parsers, sleep and wake, and more | Built and tested on the CPU path only; no GPU evidence |
-| Kernel library on current `main` | Rebuilt at ABI 1.3. On SM 86 and SM 89, conformance, greedy decode, and chat through the packaged `roost-worker` passed on 2026-11-05 on locally built libraries ([#155](https://github.com/starlinghq/roost/issues/155)). No library is released |
-| Protected fixtures and tolerances | Proposed, not adopted, so nothing can reach `supported` |
-| Packages, images and releases | None published |
-
-The [capability table](docs/capabilities.md) gives every capability's status and evidence. The [triage plan](docs/plan/triage-2026-11.md) gives the current order of work, and each issue's `status:*` label says what it is waiting on.
-
-| Gate | What it proves |
-| --- | --- |
-| M0 | Qwen3.5-0.8B parity against protected fixtures; contracts promoted to v1. Preview 1 follows |
-| M1 | Serving core: concurrency, CUDA graphs, structured output, tool calling, worker recovery |
-| M2 | MoE, speculation and quantisation, with a consumer-card scorecard against vLLM and SGLang |
-| M3 | Coverage and onboarding: unseen models in under a day, multi-LoRA, kernel candidates, soak |
-| M4 | Parallelism across GPUs and nodes, and a large MoE model |
-| M5 | Disaggregated serving, KV tiers, multimodal input and long context |
-| M6 | The replacement gate: every parity row `supported` or excluded |
-| M7 | ROCm |
+Roost pins published Starling NuGet packages. The worker owns device state, execution and allocation. A separate host process handles requests and can isolate a device fault. See the [transport and kernel contracts](docs/contracts.md) for the boundaries between components.
 
 ## Building
 
-Prerequisites: the .NET SDK version pinned in [`global.json`](global.json). The CPU path needs nothing else.
+Install the SDK version in [global.json](global.json). Run the default CPU suite from a source checkout.
 
 ```sh
 git clone https://github.com/starlinghq/roost
@@ -65,39 +88,39 @@ cd roost
 dotnet test --solution Roost.slnx
 ```
 
-The default solution runs on the CPU, against `CpuOps` and small seeded models, and needs no GPU or weights. Starling is restored as exact NuGet pins in locked mode; there are no submodules.
+The solution uses `CpuOps` and small seeded models. It needs no GPU or checkpoint. Build and run the hardware projects separately using the instructions for your device. Reserve the device through [gpu-lease](tools/gpu-lease) for each GPU run.
 
-The kernel library and the `*.Cuda` test projects need the CUDA toolkit and a GPU and are not in the solution. See [kernels/README.md](kernels/README.md). A console chat over `IChatClient` is in [samples/ChatConsole](samples/ChatConsole), and the `roost` server and its image are described in [deploy/README.md](deploy/README.md). Both need a kernel library built for your GPU and the locked model checkpoint, and with nothing on nuget.org yet the sample also needs a local package feed.
+## Status
+
+The [build plan](docs/plan/build-plan.md) defines seven gates from M0 through M6 for the main engine. M0 covers the first protected model parity checks and promotion of the contracts to v1. The Strix Halo sample is an early hardware-specific experiment. General ROCm coverage remains a separate M7 milestone.
+
+The [charter](.github/CHARTER.md#targets) describes the performance targets. Publishing throughput for a profile requires passing the [fidelity gates](evidence/) first. The [capability table](docs/capabilities.md) records the distinction between `supported`, `experimental`, `untested` and `unsupported`. There are no published Roost packages, kernel libraries or images.
 
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
-| `src/` | The engine, server, worker, model compiler, reference ops and `Starlings.Generation.Roost` |
-| `kernels/` | The CUDA kernel library and its manifest; binaries are release assets, never committed |
-| `native/` | Host-side Rust libraries behind a C ABI |
-| `evidence/` | Roost's evidence pipeline, model registry and proposed fixtures |
-| `benchmarks/` | The serving-load harness for the scorecard |
-| `tests/` | CPU tests, plus local-only GPU projects |
-| `deploy/`, `samples/` | The container image and a console sample |
-| `spikes/`, `docs/m0/` | Spike code and reports |
+| [src](src/) | Engine, server, workers, model compiler, reference operations and .NET integration |
+| [kernels](kernels/) | CUDA library, manifest and Strix Halo HIP sources |
+| [native](native/) | Host-side Rust libraries |
+| [evidence](evidence/) and [benchmarks](benchmarks/) | Model registry, proposed fixtures and serving-load harness |
+| [tests](tests/) | CPU tests and separate hardware projects |
+| [deploy](deploy/) and [samples](samples/) | Container build, console client and Strix Halo server |
+| [spikes](spikes/) and [docs/m0](docs/m0/) | Hardware investigations and reports |
 
 ## Documentation
 
-- [Capability table](docs/capabilities.md): what works today, with evidence.
-- [Triage plan](docs/plan/triage-2026-11.md): what happens next, and why.
-- [Build plan](docs/plan/build-plan.md): the backlog, streams and gates. Section 13 defines "replacement" and section 14 how Roost aims to be faster.
-- [Charter](.github/CHARTER.md) and [decision log](docs/kickoff.md).
-- [Contracts](docs/contracts.md): C1 to C9 and every change to them.
-- [Changelog](CHANGELOG.md) and [releasing](docs/releasing.md).
+- [Build plan](docs/plan/build-plan.md) and [triage plan](docs/plan/triage-2026-11.md)
+- [Charter](.github/CHARTER.md) and [decision log](docs/kickoff.md)
+- [Changelog](CHANGELOG.md) and [release process](docs/releasing.md)
 
 ## Contracts
 
-Contracts C1 to C9 are the fixed seams between the kernels, worker, engine and frontend. They are at stage v0 and contract version 6, and they change only through stream A until the M0 gate promotes them to v1. The record that used to be in this section, including each spike finding and every change after the freeze, is now [docs/contracts.md](docs/contracts.md).
+[Contracts C1 through C9](docs/contracts.md) are frozen at v0 with contract version 6. Changes go through stream A until the M0 gate promotes them to v1.
 
 ## Contributing
 
-Rules for contributors and agents are in [AGENTS.md](AGENTS.md). Start from a backlog item in build plan section 10 and its issue, and stay in that stream's paths. Fixtures and tolerances in `evidence/protected/` are changed only by the maintainer.
+Read [AGENTS.md](AGENTS.md), find the relevant backlog item in section 10 of the build plan and stay within the owning stream's paths. Only the maintainer changes protected fixtures and tolerances.
 
 ## License
 
