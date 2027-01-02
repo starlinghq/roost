@@ -8,12 +8,15 @@ internal sealed partial class Qwen4
     private const int ConvRing = Strix.Qwen4Assets.ConvRing;
     private const string DraftLayer = "mtp.layers.0.";
     private readonly bool _hasDraft;
+    private const int IndexedTokens = 98304;
+    private const int Candidates = IndexedTokens / 128;
+    private readonly bool _useDraftIndex = Environment.GetEnvironmentVariable("ROOST_STRIX_DRAFT_VOCAB") == "indexed-98304";
     private readonly int _draftVocab = Environment.GetEnvironmentVariable("ROOST_STRIX_DRAFT_VOCAB") switch
     {
         "16384" => 16384,
         "32768" => 32768,
         "65536" => 65536,
-        "98304" => 98304,
+        "98304" or "indexed-98304" => IndexedTokens,
         _ => Vocab,
     };
     private bool _speculate, _drafting, _verifying;
@@ -21,6 +24,7 @@ internal sealed partial class Qwen4
     private float[] _calibration = [], _sampleCalibration = [];
     private float _confidence;
     private int _queued = -1;
+    private DeviceSpan _draftVectors, _draftSigns;
     private DeviceSpan _draftResidual, _carry, _tokens, _best, _ids, _winner;
     private readonly Dictionary<string, (int K, int N, bool Experts)> _draftShapes = new(StringComparer.Ordinal);
 
@@ -134,6 +138,23 @@ internal sealed partial class Qwen4
         _draftResidual = Alloc(Chunk * 8192);
         _tokens = Alloc(Chunk);
         _carry = Alloc(8192);
+        if (_useDraftIndex)
+        {
+            // Recover the 128-row output transform once. Keep the right
+            // scales separate and retain the original packed target weights.
+            var head = _matrices["lm_head"];
+            if (head is not { InterleavedBands: true, K: 2048, N: Vocab, Experts: 1 })
+            {
+                throw new InvalidDataException("Expected an interleaved vocabulary projection.");
+            }
+
+            // Alloc counts 32-bit words. Store one half and one sign bit per component.
+            _draftVectors = Alloc(IndexedTokens * 1024);
+            _draftSigns = Alloc(IndexedTokens * 64);
+            _gpu.Enqueue(_gpu.Lookup("head_decode"), IndexedTokens / 128, 256,
+                new Step { A = head.Packed.Address, C = _draftVectors.Address, X = Vocab / 128 });
+            Run("head_index", IndexedTokens, _draftVectors, _draftSigns);
+        }
     }
 
     private void DraftProject(string name, DeviceSpan input, DeviceSpan output)
@@ -154,8 +175,10 @@ internal sealed partial class Qwen4
         // Draft scoring has one row. Use the second row of peak scratch
         // to carry the 256 local softmax sums into the winner reduction.
         var mass = confidence ? _best : default;
-        Run("top_one", 256, _logits, default, _best, _ids, mass, x: vocabulary);
-        Run("top_one", 1, _best, _ids, default, _winner, mass, x: 256);
+        bool compact = _drafting && _useDraftIndex;
+        int blocks = compact ? Candidates / 256 : 256;
+        Run("top_one", blocks, _logits, compact ? _qkv : default, _best, _ids, mass, x: vocabulary);
+        Run("top_one", 1, _best, _ids, default, _winner, mass, x: blocks);
     }
 
     private void FinishTopOne(Span<int> result, bool confidence)
@@ -233,18 +256,31 @@ internal sealed partial class Qwen4
             Run("inject", 32, _residual, _inject, _result);
             Run("mtp_carry", 32, _residual, _carry, x: 0, recurrent: true);
             Mix("mtp.hyper_connection_mixer.", false);
-            // The vocabulary projection has contiguous, independent 128-row
-            // bands. A smaller draft shortlist never truncates the verifier.
             var head = _matrices["lm_head"] with { N = _draftVocab };
-            _gpu.Project(head, _mixed, _logits, _rotated, _partial, 1);
+            int vocabulary = _draftVocab;
+            if (_useDraftIndex)
+            {
+                // Screen interleaved groups, then score one candidate per group.
+                // _qkv maps compact scores back to IDs for the draft reduction.
+                Run("head_query", 2, _mixed, head.Left, _rotated, _gate);
+                Run("head_screen", IndexedTokens / 8, _draftSigns, _gate, head.Right, _partial);
+                Run("head_select", Candidates / 8, _partial, _qkv, x: Candidates);
+                Run("head_rerank", Candidates / 8, _draftVectors, _rotated, head.Right, _qkv, _logits, x: IndexedTokens);
+                vocabulary = Candidates;
+            }
+            else
+            {
+                _gpu.Project(head, _mixed, _logits, _rotated, _partial, 1);
+            }
+
             if (enqueueOnly)
             {
-                EnqueueTopOne(_draftVocab, true);
+                EnqueueTopOne(vocabulary, true);
                 return -1;
             }
 
             Span<int> token = stackalloc int[1];
-            TopOne(token, _draftVocab, confidence);
+            TopOne(token, vocabulary, confidence);
             return token[0];
         }
         finally

@@ -13,8 +13,8 @@ internal sealed unsafe partial class HipSession
     private readonly nint[] _htJoint;
     private readonly nint _htDot;
     private readonly nint _htGrouped, _htVerifyGroup;
-    private readonly nint _htWmma;
-    private readonly nint _htOut, _htActivate, _htShared, _htCombine;
+    private readonly nint _htWmma, _htGateGrid, _htDownGrid, _htGateBoth, _finishExperts;
+    private readonly nint _htOut;
     private readonly nint _routeScale, _bundle, _windowPlan;
     private readonly nint _htPrompt, _htDense2, _htDense3, _htDense4, _htDense5, _htDense6, _htDense7;
 
@@ -55,8 +55,7 @@ internal sealed unsafe partial class HipSession
             throw new InvalidDataException($"Invalid HT4 scale vectors for {name}.");
         }
 
-        // Preserve the contiguous vocabulary prefix used for draft shortlists.
-        bool interleave = !gateUp && name != "lm_head";
+        bool interleave = !gateUp;
         byte[] source = file.Read(weight);
         var packed = interleave ? InterleaveBands(source, n, k, experts) : source;
         return new Ht4Matrix(PutBytes(packed), PutBytes(file.Read(left)), PutBytes(file.Read(right)),
@@ -103,19 +102,34 @@ internal sealed unsafe partial class HipSession
         DeviceSpan partial, int splits, DeviceSpan selected = default, int active = 1, int rows = 1, DeviceSpan groups = default, bool tiles = false) =>
         ProjectCore(matrix, input, output, rotated, partial, splits, selected, active, rows, groups, tiles);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ExpertGrid
+    {
+        internal Ht4Params P;
+        internal nint Gate, Up, Shared;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ExpertActivation
+    {
+        internal Ht4Params P;
+        internal nint DownLeft, GateRight, UpRight, Shared;
+    }
+
     internal void VerifyExperts(int rows, in Ht4Matrix gate, in Ht4Matrix down, in Ht4Matrix sharedGate,
         in Ht4Matrix sharedUp, in Ht4Matrix sharedDown, DeviceSpan sharedScale, DeviceSpan input, DeviceSpan logits,
         DeviceSpan selected, DeviceSpan weights, DeviceSpan scale, DeviceSpan groups, DeviceSpan rotated,
-        DeviceSpan shared, DeviceSpan partial, DeviceSpan output, DeviceSpan result)
+        DeviceSpan shared, DeviceSpan partial, DeviceSpan result)
     {
         CheckOwner();
-        if (gate is not { GateUp: true, Experts: 256, N: 1024, K: 2048 }
-            || down is not { GateUp: false, Experts: 256, N: 2048, K: 512 }
+        if (gate is not { GateUp: true, Experts: 256, N: 1024, K: 2048, InterleavedBands: false }
+            || down is not { GateUp: false, Experts: 256, N: 2048, K: 512, InterleavedBands: true }
             || sharedGate is not { GateUp: false, Experts: 1, N: 512, K: 2048, InterleavedBands: true }
             || sharedUp is not { GateUp: false, Experts: 1, N: 512, K: 2048, InterleavedBands: true }
-            || sharedDown is not { GateUp: false, Experts: 1, N: 2048, K: 512 }
+            || sharedDown is not { GateUp: false, Experts: 1, N: 2048, K: 512, InterleavedBands: true }
             || rows is < 2 or > Qwen4.VerifyRows || shared.Address == rotated.Address
-            || shared.Address == partial.Address || shared.Address == input.Address)
+            || shared.Address == partial.Address || shared.Address == input.Address
+            || rotated.Address == partial.Address || result.Address == partial.Address || rotated.Address == input.Address)
         {
             throw new ArgumentException("Expected Qwen4 verification experts.");
         }
@@ -130,6 +144,16 @@ internal sealed unsafe partial class HipSession
         Need(sharedScale, DType.U8, 16 * 4 + 2048 / 2 + 2048 / 16);
         Need(rotated, DType.F32, count * 8 * 512);
         Need(shared, DType.F32, count * 2048);
+        // Both projections need 8,192 partial sums per route. The shared
+        // expert occupies the last slot per row after the eight routed slots.
+        Need(partial, DType.F32, count * 9 * 8192);
+        Need(result, DType.F32, count * 2048);
+        Need(gate.Packed, DType.U8, 256 * 1024 * 1024);
+        Need(gate.Right, DType.U8, 256 * 1024 * 2);
+        Need(down.Packed, DType.U8, 256 * 2048 * 256);
+        Need(down.Right, DType.U8, 256 * 2048 * 2);
+        Need(sharedDown.Packed, DType.U8, 2048 * 256);
+        Need(sharedDown.Right, DType.U8, 2048 * 2);
         Need(gate.Left, DType.U8, 2048 * 2);
         Need(sharedGate.Left, DType.U8, 2048 * 2);
         Need(down.Left, DType.U8, 256 * 512 * 2);
@@ -150,31 +174,40 @@ internal sealed unsafe partial class HipSession
         Enqueue(rows > 4 ? _windowPlan : _bundle, 1, 1,
             new Qwen4.Step { A = selected.Address, B = groups.Address, T = rows });
 
-        ProjectCore(gate, default, default, rotated, partial, 8, selected, 8, rows, groups, false, down.Left, consume: true);
-        ProjectCore(down, default, output, rotated, partial, 4, selected, 8, rows, groups, false, consume: true);
-
-        // Both dense halves have the same partial-sum layout as one
-        // routed expert per row. Reuse its fused activation and H128.
-        var packet = new Joint
+        var p = new Ht4Params
         {
-            A = new Segment { Packed = sharedGate.Packed.Address, Right = sharedGate.Right.Address, N = 512 },
-            B = new Segment { Packed = sharedUp.Packed.Address, Right = sharedUp.Right.Address, N = 512, First = 512 },
-            C = new Segment { First = 1024 },
-            D = new Segment { First = 1024 },
-            P = new Ht4Params
-            {
-                Left = sharedDown.Left.Address, Rotated = shared.Address, Partial = partial.Address,
-                K = 2048, N = 1024, Splits = 8, Count = 1, Active = 1, Rows = rows,
-            },
+            Rows = rows, Packed = gate.Packed.Address, Experts = selected.Address, Groups = groups.Address,
+            Rotated = rotated.Address, Partial = partial.Address, Right = gate.Right.Address, Left = down.Left.Address,
+            Count = 256, K = 2048, N = 1024, Splits = 8, Active = 8, GateUp = 1,
         };
-        Enqueue(_htJoint[rows - 2], 8, 8, packet);
-        Enqueue(_htShared, (uint)(rows + 1) / 2, 1, packet);
-        var combine = new Qwen4.Step
+        uint routes = (uint)(rows * 8);
+        uint planes = routes + (uint)(rows + 3) / 4;
+        Enqueue(_htGateGrid, 8, 8, new ExpertGrid
         {
-            A = output.Address, B = weights.Address, C = partial.Address, D = scale.Address,
+            P = p, Gate = sharedGate.Packed.Address, Up = sharedUp.Packed.Address, Shared = shared.Address,
+        }, planes);
+        Enqueue(_htGateBoth, (uint)(rows * 4 + ((rows + 1) / 2)), 1, new ExpertActivation
+        {
+            P = p, DownLeft = sharedDown.Left.Address, GateRight = sharedGate.Right.Address,
+            UpRight = sharedUp.Right.Address, Shared = shared.Address,
+        });
+        p.Packed = down.Packed.Address;
+        p.Right = down.Right.Address;
+        p.Bands = 16;
+        p.GateUp = 0;
+        p.N = 2048;
+        p.K = 512;
+        p.Splits = 4;
+        Enqueue(_htDownGrid, 16, 4, new ExpertGrid
+        {
+            P = p, Gate = sharedDown.Packed.Address, Shared = shared.Address,
+        }, planes);
+        Enqueue(_finishExperts, 16, (uint)rows, new Qwen4.Step
+        {
+            A = partial.Address, B = weights.Address, C = partial.Address + (rows * 8 * 8192 * sizeof(float)),
+            D = scale.Address, G = selected.Address, H = down.Right.Address,
             E = result.Address, F = sharedDown.Right.Address,
-        };
-        ProjectCore(sharedDown, default, result, shared, partial, 4, default, 1, rows, default, false, consume: true, combine: combine);
+        });
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -218,7 +251,7 @@ internal sealed unsafe partial class HipSession
 
     private void ProjectCore(in Ht4Matrix matrix, DeviceSpan input, DeviceSpan output, DeviceSpan rotated,
         DeviceSpan partial, int splits, DeviceSpan selected, int active, int rows, DeviceSpan groups, bool tiles,
-        DeviceSpan left = default, bool consume = false, Qwen4.Step combine = default)
+        bool consume = false)
     {
         CheckOwner();
         int k = matrix.K, n = matrix.N, count = matrix.Experts;
@@ -249,10 +282,7 @@ internal sealed unsafe partial class HipSession
         }
         Need(rotated, DType.F32, inputElements);
         Need(partial, DType.F32, resultElements * (uint)splits);
-        if (left.Address == 0)
-        {
-            Need(output, DType.F32, resultElements);
-        }
+        Need(output, DType.F32, resultElements);
 
         if (rotated.Address == input.Address || rotated.Address == partial.Address || partial.Address == output.Address)
         {
@@ -273,7 +303,9 @@ internal sealed unsafe partial class HipSession
             Input = input.Address, Packed = matrix.Packed.Address, Left = matrix.Left.Address, Right = matrix.Right.Address,
             Experts = selected.Address, Rotated = rotated.Address, Partial = partial.Address, Output = output.Address,
             K = k, N = n, Splits = splits, GateUp = matrix.GateUp ? 1 : 0, Count = count, Active = active, Groups = groups.Address, Rows = rows,
-            Bands = matrix.InterleavedBands ? n / 128 : 0,
+            // The draft can project a prefix of a larger interleaved vocabulary.
+            // Every input tile still advances by the physical band count.
+            Bands = matrix.InterleavedBands ? checked((int)(matrix.Packed.Length / ((ulong)k * 64 * (uint)count))) : 0,
         };
         if (!consume)
         {
@@ -312,19 +344,7 @@ internal sealed unsafe partial class HipSession
             Enqueue(groups.Address != 0 ? _htGrouped : _htDot, (uint)n / 128, (uint)splits, p, (uint)(active * rows));
         }
 
-        if (left.Address != 0)
-        {
-            p.Left = left.Address;
-            Enqueue(_htActivate, (uint)(active * rows) / 2, 1, p);
-        }
-        else if (combine.A != 0)
-        {
-            Enqueue(_htCombine, 2, (uint)rows, combine);
-        }
-        else
-        {
-            Enqueue(_htOut, (uint)(n + 1023L) / 1024, (uint)(active * rows), p);
-        }
+        Enqueue(_htOut, (uint)(n + 1023L) / 1024, (uint)(active * rows), p);
     }
 
     [StructLayout(LayoutKind.Sequential)]

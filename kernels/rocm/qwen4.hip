@@ -980,8 +980,8 @@ extern "C" __global__ void bundle(Step p) {
 }
 
 // Combine the gate and up transforms directly into the next rotated input.
-__device__ inline void activate(Ht4Params p, const _Float16* ur) {
-    unsigned route = blockIdx.x * 2 + threadIdx.x/128;
+__device__ inline void activate(Ht4Params p, const _Float16* ur, unsigned start = 0) {
+    unsigned route = (blockIdx.x-start) * 2 + threadIdx.x/128;
     unsigned lane = threadIdx.x&31;
     unsigned base = ((threadIdx.x/32)&3)*128 + lane;
     if (!p.experts && route >= p.rows) return;
@@ -1012,11 +1012,25 @@ __device__ inline void activate(Ht4Params p, const _Float16* ur) {
         p.rotated[route*512+base+32*j] = gate[j] * 0.08838834764831844f;
 }
 
-extern "C" __global__ void ht4_activate(Ht4Params p) { activate(p, p.right+512); }
+struct ExpertActivation {
+    Ht4Params p;
+    const _Float16 *down_left, *gate_right, *up_right;
+    float* shared;
+};
+static_assert(sizeof(ExpertActivation) == 136);
 
-extern "C" __global__ void ht4_shared(Joint j) {
-    j.p.right = j.a.right;
-    activate(j.p,j.b.right);
+extern "C" __global__ void ht4_gate_both(ExpertActivation j) {
+    unsigned base = j.p.rows*4;
+    if (blockIdx.x < base) {
+        activate(j.p,j.p.right+512);
+    } else {
+        j.p.experts = nullptr;
+        j.p.left = j.down_left;
+        j.p.right = j.gate_right;
+        j.p.rotated = j.shared;
+        j.p.partial += base*2*8192;
+        activate(j.p,j.up_right,base);
+    }
 }
 
 extern "C" __global__ void gate_up(Step p) {
@@ -1044,27 +1058,46 @@ extern "C" __global__ void combine_experts(Step p) {
     p.e[i] = sum;
 }
 
-// Finish the shared down projection in registers. Preserve the routed
-// accumulation order and the scale rounding of the standalone projection.
-extern "C" __global__ void ht4_combine(Step p) {
-    unsigned i = (blockIdx.x * 8 + threadIdx.x / 32) * 128 + (threadIdx.x & 31);
-    unsigned row = blockIdx.y;
+// One wave per routed expert. The first wave adds these to the shared
+// projection in route order, retaining the original fp32 scale rounding.
+extern "C" __global__ void finish_experts(Step p) {
+    unsigned lane = threadIdx.x&31, wave = threadIdx.x>>5;
+    unsigned row = blockIdx.y, route = row*8+wave;
+    unsigned i = blockIdx.x * 128 + lane;
+    __shared__ float tmp[8][128];
+    unsigned expert = reinterpret_cast<const unsigned*>(p.g)[route];
+    const auto* right = reinterpret_cast<const _Float16*>(p.h);
     float a[4] = {};
     #pragma unroll
-    for (unsigned s = 0; s < 4; ++s) {
-        const float* tmp = p.c + (row*4 + s)*2048 + i;
+    for (unsigned s=0; s<4; ++s) {
+        const float* src = p.a + (route*4+s)*2048 + i;
         #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) a[j] += tmp[32*j];
+        for (unsigned j=0;j<4;++j) a[j] += src[32*j];
     }
     hadamard(a);
+    #pragma unroll
+    for (unsigned j=0; j<4; ++j) {
+        float s = expert < 256 ? float(right[expert*2048+i+32*j]) : 0.f;
+        tmp[wave][lane+32*j] = a[j] * 0.08838834764831844f * s;
+    }
+    __syncthreads();
+    if (wave) return;
+    float b[4] = {};
+    #pragma unroll
+    for (unsigned s=0; s<4; ++s) {
+        const float* src = p.c + (row*4+s)*2048 + i;
+        #pragma unroll
+        for (unsigned j=0;j<4;++j) b[j] += src[32*j];
+    }
+    hadamard(b);
     float gate = sigmoid(p.d[row]);
-    const _Float16* right = reinterpret_cast<const _Float16*>(p.f);
+    const _Float16* scale = reinterpret_cast<const _Float16*>(p.f);
     #pragma unroll
     for (unsigned j = 0; j < 4; ++j) {
         unsigned col = i + 32*j;
-        float sum = a[j] * 0.08838834764831844f * float(right[col]) * gate;
+        float sum = b[j] * 0.08838834764831844f * float(scale[col]) * gate;
         #pragma unroll
-        for (unsigned e = 0; e < 8; ++e) sum += p.a[(row*8+e)*2048+col]*p.b[row*8+e];
+        for (unsigned e = 0; e < 8; ++e) sum += tmp[e][lane+32*j]*p.b[row*8+e];
         p.e[row*2048+col] = sum;
     }
 }

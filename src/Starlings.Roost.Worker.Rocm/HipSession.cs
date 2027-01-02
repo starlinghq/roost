@@ -47,6 +47,10 @@ internal sealed unsafe partial class HipSession : IDisposable
             _htDot = Lookup("ht4_dot");
             _htGrouped = Lookup("ht4_grouped");
             _htVerifyGroup = Lookup("ht4_verify_group");
+            _htGateGrid = Lookup("ht4_gate_grid");
+            _htDownGrid = Lookup("ht4_down_grid");
+            _finishExperts = Lookup("finish_experts");
+            _htGateBoth = Lookup("ht4_gate_both");
             _htWmma = Lookup("ht4_wmma");
             _htPrompt = Lookup("ht4_prompt");
             _htDense2 = Lookup("ht4_dense2");
@@ -56,11 +60,8 @@ internal sealed unsafe partial class HipSession : IDisposable
             _htDense6 = Lookup("ht4_dense6");
             _htDense7 = Lookup("ht4_dense7");
             _htOut = Lookup("ht4_output");
-            _htCombine = Lookup("ht4_combine");
-            _htActivate = Lookup("ht4_activate");
             _deltaInputs = Lookup("delta_inputs");
             _deltaRotate = Lookup("delta_rotate");
-            _htShared = Lookup("ht4_shared");
             _routeScale = Lookup("route_scale");
             _bundle = Lookup("bundle");
             _windowPlan = Lookup("window_plan");

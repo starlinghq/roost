@@ -107,12 +107,135 @@ extern "C" __global__ void top_one(Step p) {
         float mass = 0.f;
         for (unsigned j = ix(); j < p.x; j += gridDim.x*256) {
             float term = __expf(p.a[j] - peak);
-            mass += p.b ? term*p.e[256+j] : term;
+            mass += p.c ? term : term*p.e[256+j];
         }
         mass = block_sum(mass, mass_sums);
         if (!threadIdx.x) {
-            if (p.b) p.d[1] = 1.f/mass;
+            if (!p.c) p.d[1] = 1.f/mass;
             else p.e[256+blockIdx.x] = __builtin_isfinite(peak) ? mass : 0.f;
         }
     }
+}
+
+// Experimental draft-only index. Decode one input column and 128
+// output rows per wave. Each circular tile wraps to its own final word.
+// The target uses the original HT4 projection.
+extern "C" __global__ void head_decode(Step p) {
+    unsigned lane = threadIdx.x & 31;
+    unsigned k = blockIdx.y*8 + threadIdx.x/32;
+    unsigned base = (k/16*p.x+blockIdx.x)*256;
+    float a[4];
+    #pragma unroll
+    for (unsigned r=0;r<4;++r) {
+        unsigned row = lane + r*32;
+        unsigned i = base + (row/16)*32 + row%16 + (k%16)/8*16;
+        auto w = reinterpret_cast<const unsigned*>(p.a);
+        Index cur = (Index(w[i%32==0 ? i+31 : i-1])<<32) | w[i];
+        a[r] = pk16(unsigned(cur>>(28-4*(k%8))));
+    }
+    hadamard(a);
+    #pragma unroll
+    for (unsigned r=0; r<4; ++r) {
+        unsigned row = blockIdx.x*128 + lane + 32*r;
+        reinterpret_cast<_Float16*>(p.c)[row*2048+k] = _Float16(a[r]*0.08838834764831844f);
+    }
+}
+
+extern "C" __global__ void head_index(Step p) {
+    unsigned id = blockIdx.x;
+    unsigned lane = threadIdx.x&31;
+    auto w = reinterpret_cast<const _Float16*>(p.a);
+    for (unsigned j=threadIdx.x; j<2048; j+=256) {
+        unsigned mask = unsigned(__ballot(float(w[id*2048+j]) > 0.f));
+        if (!lane) reinterpret_cast<unsigned*>(p.b)[id*64+j/32] = mask;
+    }
+}
+
+// Keep the full rotated query for reranking. For screening, encode
+// four magnitude bit planes and a sign mask per 32 components.
+extern "C" __global__ void head_query(Step p) {
+    unsigned lane = threadIdx.x & 31;
+    unsigned i = (threadIdx.x/32)*128 + lane + blockIdx.x*1024;
+    auto left = reinterpret_cast<const _Float16*>(p.b);
+    float a[4];
+    #pragma unroll
+    for (unsigned r=0;r<4;++r) a[r] = p.a[i+32*r]*float(left[i+32*r]);
+    hadamard(a);
+    float mx=0.f;
+    #pragma unroll
+    for (unsigned r=0;r<4;++r) mx = fmaxf(mx,fabsf(a[r]));
+    for (unsigned j=16;j;j/=2) mx = fmaxf(mx,__shfl_xor(mx,j,32));
+    #pragma unroll
+    for (unsigned r=0;r<4;++r) {
+        unsigned col=i+32*r;
+        p.c[col] = a[r]*0.08838834764831844f;
+        unsigned q = unsigned(rintf(fabsf(a[r])*(15.f / fmaxf(mx,1.e-12f))));
+        unsigned off = (col/32)*6;
+        unsigned sign = unsigned(__ballot(a[r] < 0));
+        auto bits = reinterpret_cast<unsigned*>(p.d);
+        if (!lane) {
+            bits[off] = sign;
+            p.d[off+1] = mx;
+        }
+        #pragma unroll
+        for (unsigned j=0;j<4;++j) {
+            unsigned mask = unsigned(__ballot(q & (1u<<j)));
+            if (!lane) bits[off+2+j] = mask;
+        }
+    }
+}
+
+extern "C" __global__ void head_screen(Step p) {
+    unsigned id = ix()/32, lane = threadIdx.x&31;
+    float sum=0.f;
+    #pragma unroll
+    for (unsigned col=lane; col<64; col+=32) {
+        auto q = reinterpret_cast<const unsigned*>(p.b) + col*6;
+        unsigned signs = reinterpret_cast<const unsigned*>(p.a)[id*64+col] ^ q[0];
+        int score = 0;
+        #pragma unroll
+        for (unsigned j=0;j<4;++j) {
+            unsigned mask=q[2+j];
+            // The query stores negative signs and the weights positive
+            // signs, so XOR marks products with matching signs.
+            score += (2*int(__popc(signs & mask)) - int(__popc(mask))) * (1<<j);
+        }
+        sum += score * p.b[col*6+1];
+    }
+    sum=wave_sum(sum);
+    if (!lane) p.d[id]=sum*float(reinterpret_cast<const _Float16*>(p.c)[id]);
+}
+
+extern "C" __global__ void head_select(Step p) {
+    unsigned i = ix()/32, lane = threadIdx.x&31;
+    float best = -__builtin_inff();
+    int id = -1;
+    #pragma unroll
+    for (unsigned j=0; j<4; ++j) {
+        unsigned token = i + (lane + j*32)*p.x;
+        argmax_pair(best, id, p.a[token], int(token));
+    }
+    for (int d=16; d; d>>=1)
+        argmax_pair(best, id, __shfl_down(best,d,32), __shfl_down(id,d,32));
+    if (!lane) reinterpret_cast<int*>(p.b)[i] = id;
+}
+
+using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+extern "C" __global__ void head_rerank(Step p) {
+    unsigned lane = threadIdx.x & 31;
+    unsigned i = ix()/32;
+    unsigned id = reinterpret_cast<const unsigned*>(p.d)[i];
+    if (id >= p.x) {
+        if (!lane) p.e[i] = -__builtin_inff();
+        return;
+    }
+    float sum=0.f;
+    #pragma unroll 4
+    for (unsigned k=lane; k<256;k+=32) {
+        auto w = reinterpret_cast<const Half8*>(p.a)[id*256+k];
+        #pragma unroll
+        for (unsigned j=0;j<8;++j) sum=fmaf(p.b[k*8+j],float(w[j]),sum);
+    }
+    sum=wave_sum(sum);
+    if (!lane) p.e[i] = sum*float(reinterpret_cast<const _Float16*>(p.c)[id]);
 }

@@ -547,7 +547,7 @@ internal sealed partial class Qwen4 : IDisposable
                 _matrices[p + "shared_expert.gate_proj"], _matrices[p + "shared_expert.up_proj"],
                 _matrices[p + "shared_expert.down_proj"], _weights[p + "shared_expert_gate.weight"],
                 _mixed, _expertGates, _expertIds, _expertWeights, _sharedWeight, _groups,
-                _rotated, _gateUp, _partial, _expertOut, _result);
+                _rotated, _gateUp, _partial, _result);
         }
         else
         {

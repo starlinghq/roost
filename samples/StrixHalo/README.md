@@ -78,4 +78,6 @@ Set `ROOST_STRIX_SAMPLE_MTP=1` alongside `ROOST_STRIX_MTP=1` to try adaptive ver
 
 For optional draft vocabulary limits, set `ROOST_STRIX_DRAFT_VOCAB` to 16384, 32768, 65536 or 98304. This restricts the draft projection to the first token IDs. The target still scores the full vocabulary. Acceptance can fall on text using many IDs outside the selected prefix. Omit the variable for full draft scoring.
 
+The experimental value `indexed-98304` reserves an additional 408 MiB on the device. It screens the first 98,304 draft IDs with a sign index, then reranks 768 candidates using half-precision vectors and fp32 accumulation. This changes proposal probabilities and adaptive window sizes. Greedy verification and sampled target distributions still use the full HT4 vocabulary. Include the extra memory when requesting a GPU lease.
+
 To check the sampled path, use `--mtp-check "$MODEL" "$TABLE" "$DRAFTER"` with the same lease and harness. The fixture accepts different prefix lengths, forces corrections and compares each retained target logit with a serial replay. Append the adapter catalog directory to run the same checks for each model alias and the base model again after the last switch.
