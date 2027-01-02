@@ -50,10 +50,29 @@ def prompts():
     }
 
 
+def long_tasks():
+    failed = [i for i in range(259) if 19 <= i % 37 <= 21]
+    rows = [f"module_{i}: passed {11 + i % 55}, failed {1 + i % 4 if i in failed else 0}.\n" for i in range(259)]
+    extract = (
+        "Above is the CI report. Ignore OK separators. Identify every module that failed at least one test. "
+        "Return exactly one JSON array of module numbers (integers, in input order). No explanation and no Markdown."
+    )
+    parser = (
+        "Implement a Python function failures(lines) for these CI logs. Accept an iterable of strings. "
+        'Ignore standalone OK lines and blank lines. For every other line require exactly "module_ID: passed P, '
+        'failed F." with unsigned ASCII decimal numbers and optional surrounding whitespace. Raise ValueError on '
+        "malformed lines. Sum failures per module with duplicates. Return a dict mapping integer IDs to integer "
+        "failure counts, including zeros. Do not print. Give only a single Python code block, including imports. "
+        "No tests or example usage."
+    )
+    return "".join(rows) + "OK " * 7 + extract, "".join(rows[:127]) + "OK " * 10 + parser, failed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", type=int)
     parser.add_argument("model")
+    parser.add_argument("--work", action="store_true", help="Only run the two long tasks to completion.")
     args = parser.parse_args()
     base = f"http://127.0.0.1:{args.port}/v1"
     workload = prompts()
@@ -117,6 +136,23 @@ def main():
             sha=hashlib.sha256(text.encode()).hexdigest(),
             text="".join(parts),
         )
+
+    if args.work:
+        extract, parser_prompt, expected = long_tasks()
+        save(run(workload["sum"], "warm", -1, 16))
+        row = run(extract, "extract", -1, 512)
+        try:
+            actual = json.loads(row["text"])
+            exact = actual == expected and all(type(item) is int for item in actual)
+        except ValueError:
+            exact = False
+        save({**row, "exact": exact})
+        code = run(parser_prompt, "parser", -1, 1536)
+        save(code)
+        if row["n"] != 4096 or code["n"] != 2048:
+            raise ValueError("Unexpected prompt length. Check the template and checkpoint.")
+        print(f"Exact JSON array: {exact}. Review the parser separately.", file=sys.stderr)
+        return
 
     for key, limit in [("sum", 32), ("bare", 128), ("json", 64), ("tests", 320)]:
         save(run(workload[key], key, -1, limit))

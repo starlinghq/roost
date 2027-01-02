@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Starlings.Weights;
 
 // The normal chat route still owns request validation, scheduling, streaming and
 // sampling. Substitute request-local placeholders only after validating user text.
@@ -27,7 +28,14 @@ internal sealed class GemmaRequests : IDisposable
             Remaining -= item.Bytes.Length;
             Items.Add(item);
             string key = Guid.NewGuid().ToString("N");
-            Replacements.Add((key, item.Prepare().Render()));
+            // The worker prepares pixels once. The host needs only the grid to tokenize the prompt.
+            string rendered = item.Kind switch
+            {
+                GemmaMedia.ImageToken => GemmaMedia.RenderImage(item.Width, item.Height),
+                GemmaMedia.VideoToken => GemmaMedia.RenderImage(item.Width, item.Height, TimeSpan.FromMilliseconds(item.Milliseconds)),
+                _ => item.Prepare().Render(),
+            };
+            Replacements.Add((key, rendered));
             return key;
         }
 

@@ -148,6 +148,8 @@ HF_HUB_OFFLINE=1 vllm serve "$SOURCE" --served-model-name gemma4 --host 127.0.0.
   --max-model-len 4608 --max-num-seqs 4 --gpu-memory-utilization 0.88 --no-enable-prefix-caching --seed 1
 ```
 
+Add `--work` to each command for two separate tasks with room to finish. The client scores an ordered JSON array of failing modules from 4,096 input tokens and records a Python parser written from 2,048 input tokens. Check the finish reason and inspect the code before testing it. Include malformed lines, Unicode digits, incorrect internal whitespace and duplicate IDs. The client never executes model output.
+
 The client excludes startup, warms up at each length and measures five streamed responses each at 38, 1,025 and 4,096 prompt tokens. It checks the input counts and requires 65 output tokens for timing. Time to first content begins before the HTTP request. Decode speed counts the remaining 64 tokens through the end of the stream. Three four-client trials include prompt processing in the aggregate rate.
 
 Review the output before interpreting speed. The untimed prompts check arithmetic, bare Python, exact JSON and interval merging at two output limits. The client records completion reasons and generated text without running it. Short output limits can truncate a solution. In local tests both engines sometimes emitted Markdown fences for a bare-code request or supplied more than three assertions. Use [check_gemma.py](check_gemma.py) separately to test media handling and request isolation.
