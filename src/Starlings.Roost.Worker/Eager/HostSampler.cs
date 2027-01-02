@@ -63,13 +63,25 @@ public sealed unsafe class HostSampler
     /// <param name="logits">The selected rows of float32 logits, [sampling sequences, vocab], in plan order.</param>
     /// <returns>The tokens, logprobs and stop flags.</returns>
     /// <exception cref="ArgumentException"><paramref name="logits"/> does not hold one row per sampling sequence.</exception>
-    public SampledStep Sample(ParsedPlan plan, ReadOnlySpan<float> logits)
+    public SampledStep Sample(ParsedPlan plan, ReadOnlySpan<float> logits) => SampleMasked(plan, logits, []);
+
+    /// <summary>Samples with an optional allowed-token mask, applied before top-k and probability filtering.</summary>
+    /// <param name="plan">The validated plan.</param>
+    /// <param name="logits">The raw logits in sampling row order. Logprobs still describe these raw rows.</param>
+    /// <param name="mask">Empty or ceil(vocab / 32) words per sampling row. A set bit permits its token.</param>
+    /// <returns>The sampled rows. An empty set of eligible tokens gives id -1.</returns>
+    public SampledStep SampleMasked(ParsedPlan plan, ReadOnlySpan<float> logits, ReadOnlySpan<uint> mask)
     {
         ArgumentNullException.ThrowIfNull(plan);
         int rows = plan.Selected;
         if (logits.Length != (long)rows * _vocab)
         {
             throw new ArgumentException($"{logits.Length} logits for {rows} rows of {_vocab}", nameof(logits));
+        }
+
+        if (!mask.IsEmpty && mask.Length != (long)rows * ((_vocab + 31L) / 32))
+        {
+            throw new ArgumentException("Expected one vocabulary mask per sampling row.", nameof(mask));
         }
 
         _clock++;
@@ -94,7 +106,7 @@ public sealed unsafe class HostSampler
         var result = new SampledStep(new int[rows], new ResultLogprob[]?[rows], new bool[rows]);
         if (rows > 0)
         {
-            Run(plan, logits, sampled, histories, result);
+            Run(plan, logits, mask, sampled, histories, result);
         }
 
         for (int r = 0; r < rows; r++)
@@ -167,7 +179,7 @@ public sealed unsafe class HostSampler
         }
     }
 
-    private void Run(ParsedPlan plan, ReadOnlySpan<float> logits, ParsedSequence[] seqs, History[] histories, SampledStep result)
+    private void Run(ParsedPlan plan, ReadOnlySpan<float> logits, ReadOnlySpan<uint> mask, ParsedSequence[] seqs, History[] histories, SampledStep result)
     {
         int rows = seqs.Length;
         int vocab = _vocab;
@@ -236,6 +248,7 @@ public sealed unsafe class HostSampler
         fixed (int* pTopK = topK, pCounts = counts, pStopRanges = stopRanges, pStopIds = stopIds, pIds = ids, pStopFlags = stopFlags, pTopIds = topIds)
         fixed (ulong* pSeeds = seeds, pOffsets = offsets)
         fixed (uint* pPrompt = prompt)
+        fixed (uint* pMask = mask)
         {
             CpuOps.Sample(new SampleArgs
             {
@@ -256,6 +269,7 @@ public sealed unsafe class HostSampler
                 FrequencyPenalty = Span(pFreq, rows, DType.F32),
                 TokenCounts = penalties ? Span(pCounts, counts.Length, DType.I32) : default,
                 PromptMask = penalties ? Span(pPrompt, prompt.Length, DType.U32) : default,
+                Mask = mask.IsEmpty ? default : Span(pMask, mask.Length, DType.U32),
                 StopIds = Span(pStopIds, stopIds.Length, DType.I32),
                 StopRanges = Span(pStopRanges, stopRanges.Length, DType.I32),
                 StopFlags = Span(pStopFlags, rows, DType.I32),

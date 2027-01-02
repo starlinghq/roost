@@ -355,6 +355,7 @@ public sealed class RoostChatClient : IChatClient, IAsyncDisposable
         // IDs for a thinking request, keeping all other control tokens out of decoded text.
         int? openThink = parser?.ParsesThinking == true ? model.Tokenizer.TokenToId("<think>") : null;
         int? closeThink = parser?.ParsesThinking == true ? model.Tokenizer.TokenToId("</think>") : null;
+        _options.Worker.BeforeSubmit?.Invoke(id.Value);
         var telemetry = Telemetry.Start(responseId, started, ids.Length);
         var channel = _backend.Submit(request);
         var calls = new StrongBox<int>(0); // tool calls returned so far, for their ids

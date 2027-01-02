@@ -23,6 +23,33 @@ public sealed class ChatClientTests
     private static CancellationToken Timeout => TestContext.Current.CancellationToken;
 
     [Fact]
+    public async Task CustomWorkerRegistrationPrecedesSubmissionAndUsesTheResponseHandle()
+    {
+        var executors = new List<ScriptedExecutor>();
+        var handles = new List<ulong>();
+        void Register(ulong handle)
+        {
+            Assert.Empty(executors.Single().Steps);
+            handles.Add(handle);
+        }
+
+        await using var client = await TestRig.InProcessAsync(new Script { Tokens = ReplyIds }, executors,
+            o => o with { Worker = o.Worker with { BeforeSubmit = Register } });
+        await Assert.ThrowsAsync<RoostChatException>(() => client.GetResponseAsync(
+            [new ChatMessage(ChatRole.User, new string('x', 400))], cancellationToken: Timeout));
+        Assert.Empty(handles);
+        for (int i = 0; i < 2; ++i)
+        {
+            executors.Single().Steps.Clear();
+            var response = await client.GetResponseAsync(Hi, cancellationToken: Timeout);
+            Assert.Equal($"roost-{handles[i]}", response.ResponseId);
+        }
+
+        Assert.Equal(2, handles.Count);
+        Assert.NotEqual(handles[0], handles[1]);
+    }
+
+    [Fact]
     public async Task ResidentAdaptersUseTheSelectedSlotThroughAllChunksAndReturnToBase()
     {
         var executors = new List<ScriptedExecutor>();
