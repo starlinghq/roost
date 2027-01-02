@@ -58,7 +58,7 @@ internal enum PlanScope
 /// allocate" clause of C3 on the first step of each shape: that is the warm-up step graph capture (R-033) removes.
 /// </para>
 /// </remarks>
-public sealed unsafe class CudaOpsSession : IDisposable
+public sealed unsafe partial class CudaOpsSession : IDisposable
 {
     [ThreadStatic]
     private static CudaOpsSession? s_current;
@@ -216,6 +216,17 @@ public sealed unsafe class CudaOpsSession : IDisposable
         where T : unmanaged
     {
         _launches[kernel.Op] = _launches.GetValueOrDefault(kernel.Op) + 1;
+        if (kernel.Op != OpId.PagedAttention)
+        {
+            if (_warming && ((kernel.Flags & VariantTraits.GraphCapturable) == 0 ||
+                ((kernel.Flags & VariantTraits.NeedsPlan) != 0 && scope != PlanScope.PerShape)))
+            {
+                _unsupported = true;
+            }
+
+            Recording?.Count(kernel.Op);
+        }
+
         fixed (T* p = &parameters)
         {
             if (kernel.Workspace == 0)
@@ -255,6 +266,7 @@ public sealed unsafe class CudaOpsSession : IDisposable
     public void Dispose()
     {
         _ = CudaRuntime.cudaStreamSynchronize(Stream);
+        ResetDecode();
         foreach (var e in _workspaces.Values)
         {
             e.Dispose();
@@ -275,7 +287,23 @@ public sealed unsafe class CudaOpsSession : IDisposable
 
         if (entry.Fits(sizes))
         {
+            if (Recording is not null && kernel.Op != OpId.PagedAttention)
+            {
+                entry.Captured = true;
+            }
+
             return entry;
+        }
+
+        if (Recording is not null && kernel.Op != OpId.PagedAttention)
+        {
+            throw new InvalidOperationException("decode workspace changed during capture");
+        }
+
+        if (entry.Captured)
+        {
+            ResetDecode();
+            entry.Captured = false;
         }
 
         // In-flight kernels may still read the old buffers.
@@ -305,6 +333,7 @@ public sealed unsafe class CudaOpsSession : IDisposable
 
         public Workspace Value;
         public long PlannedFor;
+        public bool Captured;
 
         public bool Fits(in WorkspaceSizes s) =>
             Value.StructSize != 0

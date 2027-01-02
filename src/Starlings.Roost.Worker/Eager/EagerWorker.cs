@@ -198,7 +198,9 @@ public sealed unsafe class EagerWorker : IDisposable
     /// <exception cref="WeightLoadException">The file does not match the lock or the model.</exception>
     public void LoadWeights(string path, LockedFile locked)
     {
+        _session.ResetDecode();
         _loaded?.Dispose();
+        _loaded = null;
         _loaded = ModelWeightLoader.Load(path, locked, _model.WeightSlots, _allocator);
         _weights = _loaded.Spans;
         _model.CheckBackend<CudaOps>();
@@ -272,7 +274,16 @@ public sealed unsafe class EagerWorker : IDisposable
             plan.KvBlocks);
         _session.SetStepTables(_planRegion.Address, _planHost.Address, _layout.PlanBytes);
         clock.Restart();
-        _model.Forward<TOps>(in input);
+        if (typeof(TOps) == typeof(CudaOps) && _model is IFixedDecodeModel fixedModel && Sm == 86 &&
+            !_session.UseChunkedGdnPrefill && input.MaxSequences == 1 && input.Sequences == 1 &&
+            input.Tokens == 1 && input.Selected == 1)
+        {
+            _session.Decode(fixedModel, input);
+        }
+        else
+        {
+            _model.Forward<TOps>(in input);
+        }
 
         // The existing event orders the download after both the forward and any device-side reduction.
         var logits = _model.Logits(in input);

@@ -32,8 +32,13 @@ public sealed unsafe class DeviceAllocator : IDisposable
     /// <summary>Every device allocation starts on this many bytes (cuBLASLt and the 16-byte vector loads want 256).</summary>
     public const long Alignment = 256;
 
+    // Driver allocations for graph executables are opaque. Charge a conservative allowance for
+    // the single decode bucket while it is live, including capture and initial launch.
+    private const long GraphAllowance = 32L * 1024 * 1024;
+
     private readonly List<DeviceBuffer> _live = [];
     private readonly long _budgetBytes;
+    private long _graphBytes;
     private bool _disposed;
 
     /// <summary>Creates an allocator for one device.</summary>
@@ -48,7 +53,7 @@ public sealed unsafe class DeviceAllocator : IDisposable
     /// <summary>The CUDA device ordinal.</summary>
     public int Device { get; }
 
-    /// <summary>Device bytes currently allocated through this allocator.</summary>
+    /// <summary>Device bytes allocated or reserved through this allocator.</summary>
     public long AllocatedBytes { get; private set; }
 
     /// <summary>Pinned host bytes currently allocated through this allocator.</summary>
@@ -119,7 +124,35 @@ public sealed unsafe class DeviceAllocator : IDisposable
 
     /// <summary>The live device allocations, for the allocation report.</summary>
     /// <returns>Purpose and bytes of each.</returns>
-    public IReadOnlyList<(string Purpose, long Bytes)> Report() => [.. _live.Select(static b => (b.Purpose, b.Bytes))];
+    public IReadOnlyList<(string Purpose, long Bytes)> Report()
+    {
+        var entries = _live.Select(static b => (b.Purpose, b.Bytes)).ToList();
+        if (_graphBytes != 0)
+        {
+            entries.Add(("decode graph reserve", _graphBytes));
+        }
+
+        return entries;
+    }
+
+    internal bool TryReserveDecodeGraph(ulong freeBytes)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (freeBytes < GraphAllowance || _graphBytes != 0 || (_budgetBytes > 0 && _budgetBytes - AllocatedBytes < GraphAllowance))
+        {
+            return false;
+        }
+
+        _graphBytes = GraphAllowance;
+        AllocatedBytes += _graphBytes;
+        return true;
+    }
+
+    internal void ReleaseDecodeGraph()
+    {
+        AllocatedBytes -= _graphBytes;
+        _graphBytes = 0;
+    }
 
     /// <summary>Frees every allocation still live.</summary>
     public void Dispose()
@@ -130,6 +163,7 @@ public sealed unsafe class DeviceAllocator : IDisposable
         }
 
         _disposed = true;
+        ReleaseDecodeGraph();
         foreach (var b in _live.ToArray())
         {
             b.Dispose();
