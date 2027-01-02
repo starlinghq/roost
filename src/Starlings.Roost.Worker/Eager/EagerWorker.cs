@@ -104,10 +104,8 @@ public sealed unsafe class EagerWorker : IDisposable
         ArgumentNullException.ThrowIfNull(manifest);
         _model = model;
         _options = options;
-        CudaLibraryResolver.Install(manifest.CudaMajor);
-        Sm = CudaCheck.ComputeCapability(options.Device);
-        string file = KernelLibraryNames.Find(Sm, [options.KernelDirectory], KernelLibraryNames.Current())
-            ?? throw new ProfileUnsupportedException(OpId.None, Sm, $"no kernel library for SM {Sm} in {options.KernelDirectory}");
+        DeviceInfo = CudaDeviceInfo.Detect(options.Device, manifest);
+        string file = DeviceInfo.FindLibrary(options.KernelDirectory);
         _library = KernelLibrary.Load(file, new KernelLoadOptions(manifest, Sm, options.AllowUntested));
         _allocator = new DeviceAllocator(options.Device, options.BudgetBytes);
         _allocator.Select();
@@ -181,8 +179,11 @@ public sealed unsafe class EagerWorker : IDisposable
         }
     }
 
+    /// <summary>The device and CUDA versions detected before kernel selection.</summary>
+    public CudaDeviceInfo DeviceInfo { get; }
+
     /// <summary>The device's SM.</summary>
-    public int Sm { get; }
+    public int Sm => DeviceInfo.Sm;
 
     /// <summary>The output of the most recent step (diagnostics: the executor path returns only the C2 result).</summary>
     public EagerStepOutput? LastOutput { get; private set; }
