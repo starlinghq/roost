@@ -1,7 +1,7 @@
 // CausalConv1d (ROOST_OP_CAUSAL_CONV1D) for the Qwen3.5-0.8B linear-attention layers (R-034): depthwise causal
 // convolution of width <= 16 (4 for Qwen3.5) over packed sequences, [tokens, channels] layout, per-sequence conv state
 // in a pool slot. CpuOps.CausalConv1d is the definition. S3 did not cover this op, so it is plain CUDA C++ rather than
-// Triton AOT. Two launches: outputs (one thread per token and channel; reads the old state), then the state update
+// Triton AOT. The general path launches outputs (one thread per token and channel), then the state update
 // (one thread per sequence and channel), so no thread reads a state another thread has already overwritten.
 
 #include <cuda_bf16.h>
@@ -23,6 +23,56 @@ template <>
 __device__ __forceinline__ float FromF<float>(float v) { return v; }
 template <>
 __device__ __forceinline__ __nv_bfloat16 FromF<__nv_bfloat16>(float v) { return __float2bfloat16_rn(v); }
+
+#if ROOST_SM == 86
+// A single BF16 sequence of width four needs only one launch. Each thread handles one channel
+// and four consecutive tokens. Only tile zero reads the incoming state. It can therefore also
+// write the final state while later tiles take all three history values from the immutable input.
+using Bf16 = __nv_bfloat16;
+
+__global__ void WidthFour(const Bf16* input, const Bf16* weight, Bf16* output, Bf16* pool,
+                          const int32_t* slots, int tokens, int channels) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= channels) {
+    return;
+  }
+  const int start = blockIdx.y * 4;
+  const auto* w = weight + 4 * c;
+  const float w0 = ToF(w[0]), w1 = ToF(w[1]), w2 = ToF(w[2]), w3 = ToF(w[3]);
+  auto* state = pool + (static_cast<int64_t>(slots[0]) * channels + c) * 3;
+  const auto* x = input + static_cast<int64_t>(start) * channels + c;
+  auto* y = output + static_cast<int64_t>(start) * channels + c;
+  Bf16 oldest = start ? x[-3 * channels] : state[0];
+  Bf16 middle = start ? x[-2 * channels] : state[1];
+  Bf16 newest = start ? x[-channels] : state[2];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    if (start + j < tokens) {
+      const Bf16 value = x[j * channels];
+      float v = 0.0f;
+      v += w0 * ToF(oldest);
+      v += w1 * ToF(middle);
+      v += w2 * ToF(newest);
+      v += w3 * ToF(value);
+      y[j * channels] = FromF<Bf16>(v / (1.0f + expf(-v)));
+      oldest = middle;
+      middle = newest;
+      newest = value;
+    }
+  }
+  if (start == 0) {
+    if (tokens > 4) {
+      const auto* last = input + static_cast<int64_t>(tokens - 1) * channels + c;
+      oldest = last[-2 * channels];
+      middle = last[-channels];
+      newest = last[0];
+    }
+    state[0] = oldest;
+    state[1] = middle;
+    state[2] = newest;
+  }
+}
+#endif
 
 // Index of the sequence holding token t: the last b with cu[b] <= t < cu[b + 1] (empty sequences are skipped).
 __device__ __forceinline__ int SequenceOf(const int32_t* cu, int batch, int t) {
@@ -165,6 +215,19 @@ extern "C" RoostStatus roost_causal_conv1d_run(RoostContext* ctx, const void* pa
     return Fail(ROOST_STATUS_INVALID_ARGUMENT, "CausalConv1d: input and output must not alias");
   }
   const auto s = static_cast<cudaStream_t>(stream);
+#if ROOST_SM == 86
+  if (act == ROOST_DTYPE_BF16 && st == ROOST_DTYPE_BF16 && p.batch == 1 && p.width == 4 && !has_bias &&
+      p.silu != 0 && p.tokens <= 16384) {
+    using roost_hybrid_conv::Bf16;
+    dim3 grid(roost_hybrid::CeilDiv(p.channels, 128), roost_hybrid::CeilDiv(p.tokens, 4));
+    roost_hybrid_conv::WidthFour<<<grid, 128, 0, s>>>(
+        static_cast<const Bf16*>(p.input.address), static_cast<const Bf16*>(p.weight.address),
+        static_cast<Bf16*>(p.output.address), static_cast<Bf16*>(p.conv_state.address),
+        static_cast<const int32_t*>(p.state_slots.address), static_cast<int>(p.tokens), static_cast<int>(p.channels));
+    auto err = cudaGetLastError();
+    return err == cudaSuccess ? ROOST_STATUS_OK : roost_hybrid::CudaFail(err);
+  }
+#endif
   if (act == ROOST_DTYPE_BF16) {
     return st == ROOST_DTYPE_BF16 ? roost_hybrid_conv::Launch<__nv_bfloat16, __nv_bfloat16>(p, s)
                                   : roost_hybrid_conv::Launch<__nv_bfloat16, float>(p, s);

@@ -15,6 +15,14 @@ internal static unsafe class StateCases
         Conv(lib, r, stream, "conv/qwen35 decode 8 x 1 token", DType.BF16, DType.BF16, [1, 1, 1, 1, 1, 1, 1, 1], 6144, 4, bias: false, silu: true, slots: 10, order: [9, 3, 1, 8, 0, 4, 2, 6], seed: 2);
         Conv(lib, r, stream, "conv/qwen35 one 2-token sequence", DType.BF16, DType.BF16, [2], 6144, 4, bias: false, silu: true, slots: 2, order: [1], seed: 3);
         Conv(lib, r, stream, "conv/qwen35 one 1-token sequence", DType.BF16, DType.BF16, [1], 6144, 4, bias: false, silu: true, slots: 2, order: [0], seed: 4);
+        // A partial first tile, an exact tile, and a final partial tile after multiple full ones.
+        // Include an odd channel count and a nonzero slot with untouched neighbors.
+        foreach (int length in new[] { 3, 4, 5, 37, 16384 })
+        {
+            Conv(lib, r, stream, $"conv/width four, {length} tokens", DType.BF16, DType.BF16, [length],
+                length == 16384 ? 17 : 259, 4, bias: false, silu: true, slots: 3, order: [1], seed: 70 + length);
+        }
+
         Conv(lib, r, stream, "conv/bf16 act f32 state, bias, no silu", DType.BF16, DType.F32, [17, 3, 1], 1000, 4, bias: true, silu: false, slots: 5, order: [4, 0, 2], seed: 5);
         Conv(lib, r, stream, "conv/f32 width 7", DType.F32, DType.F32, [40, 2, 9], 333, 7, bias: true, silu: true, slots: 4, order: [3, 1, 0], seed: 6);
         Conv(lib, r, stream, "conv/f32 width 16", DType.F32, DType.F32, [64, 1, 20], 130, 16, bias: false, silu: false, slots: 3, order: [2, 0, 1], seed: 7);
