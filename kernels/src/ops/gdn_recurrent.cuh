@@ -8,7 +8,11 @@
 namespace roost_gdn_op::recurrent {
 
 using Bf16 = __nv_bfloat16;
-constexpr int kVectors = 82;  // 32 key, 32 query, 16 value, one decay/beta and one pad to a 32-byte boundary
+// Keep the full workspace reservation. On SM86 the packed rows contain just 32 key,
+// 32 query and one decay/beta vector. A dense copy of V can follow them when needed.
+constexpr int kReservedVectors = 82;
+constexpr bool kSeparateValues = ROOST_SM == 86;
+constexpr int kVectors = kSeparateValues ? 65 : kReservedVectors;
 // On SM86 four lanes own a column. Each lane holds four of the original 16 partial sums,
 // so two reduction levels stay in registers. Other architectures keep the 16-lane layout.
 constexpr int kThreads = 128;
@@ -20,6 +24,8 @@ constexpr int kRows = kParts * 8;
 constexpr int kBlockColumns = kThreads / kLanes * kColumns;
 static_assert(kDim == kRows * kLanes && kDim % kBlockColumns == 0);
 constexpr int kBlocks = kDim / kBlockColumns;
+constexpr int kValueVectors = kBlockColumns / 8;
+static_assert(!kSeparateValues || kVectors + kDim / 8 <= kReservedVectors);
 
 __device__ __forceinline__ float Norm(const Bf16* ptr) {
   const float a = __bfloat162float(ptr[0]), b = __bfloat162float(ptr[1]);
@@ -43,39 +49,50 @@ __device__ __forceinline__ float Divide(float x, float y) {
 // One warp per (token, head). The views can be unaligned and have different row strides. Pack by head
 // in time order. Transpose groups of 16 rows to load eight scalars as two float4s.
 __global__ void Pack(const Bf16* q, const Bf16* k, const Bf16* v, const float* g, const Bf16* beta,
-                     float4* packed, uint32_t n, uint32_t qs, uint32_t ks, uint32_t vs, float scale) {
-  const uint32_t t = blockIdx.x * (kThreads / 32) + threadIdx.x / 32;
+                     float4* packed, uint32_t n, uint32_t qs, uint32_t ks, uint32_t vs, float scale,
+                     Bf16* staged_values) {
+  // Adjacent SM86 blocks read adjacent heads of the same four input rows.
+  const uint32_t group = kSeparateValues ? blockIdx.x / kHeads : blockIdx.x;
+  const uint32_t t = group * (kThreads / 32) + threadIdx.x / 32;
   if (t >= n) {
     return;
   }
-  const int h = blockIdx.y, lane = threadIdx.x % 32;
+  const int h = kSeparateValues ? blockIdx.x % kHeads : blockIdx.y;
+  const int lane = threadIdx.x % 32;
   q += uint64_t{t} * qs + h * kDim;
   k += uint64_t{t} * ks + h * kDim;
-  v += uint64_t{t} * vs + h * kDim;
   const float nq = Norm(q + lane * 4);
   const float nk = Norm(k + lane * 4);
-  float4* row = packed + (uint64_t{blockIdx.y} * n + t) * kVectors;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const int col = lane + i * 32;
-    const int dst = (col % 16) * 4 + (col / 16) % 4 + (col / 64) * 64;
-    reinterpret_cast<float*>(row)[dst] = Divide(__bfloat162float(k[col]), nk);
-    reinterpret_cast<float*>(row + 32)[dst] = __fmul_rn(Divide(__bfloat162float(q[col]), nq), scale);
-  }
-  // An odd stride can leave only some token rows aligned. Check this row before vectorizing.
-  if (ROOST_SM == 86 && (reinterpret_cast<uintptr_t>(v) % alignof(uint2)) == 0) {
-    reinterpret_cast<uint2*>(row + 64)[lane] = reinterpret_cast<const uint2*>(v)[lane];
+  float4* row = packed + (static_cast<uint64_t>(h) * n + t) * kVectors;
+  if constexpr (kSeparateValues) {
+    // Each lane writes a full vector in the order Update consumes it.
+    const int c = lane % 16 + (lane / 16) * 64;
+    auto key = [&](int i) { return Divide(__bfloat162float(k[c + i * 16]), nk); };
+    auto query = [&](int i) { return __fmul_rn(Divide(__bfloat162float(q[c + i * 16]), nq), scale); };
+    row[lane] = make_float4(key(0), key(1), key(2), key(3));
+    row[lane + 32] = make_float4(query(0), query(1), query(2), query(3));
   } else {
 #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int col = lane + i * 32;
+      const int dst = (col % 16) * 4 + (col / 16) % 4 + (col / 64) * 64;
+      reinterpret_cast<float*>(row)[dst] = Divide(__bfloat162float(k[col]), nk);
+      reinterpret_cast<float*>(row + 32)[dst] = __fmul_rn(Divide(__bfloat162float(q[col]), nq), scale);
+    }
+  }
+  if (!kSeparateValues || staged_values != nullptr) {
+    v += uint64_t{t} * vs + h * kDim;
+    auto* dst = kSeparateValues ? staged_values + uint64_t{t} * kRow + h * kDim : reinterpret_cast<Bf16*>(row + 64);
+#pragma unroll
     for (int i = lane; i < kDim; i += 32) {
-      reinterpret_cast<Bf16*>(row + 64)[i] = v[i];
+      dst[i] = v[i];
     }
   }
   if (lane == 0) {
     float decay;
     asm("ex2.approx.f32 %0, %1;" : "=f"(decay) : "f"(__fmul_rn(g[t * kHeads + h], 1.4426950408889634f)));
-    row[80] = make_float4(decay, __bfloat162float(beta[t * kHeads + h]), 0, 0);
-    row[81] = float4{};
+    row[kSeparateValues ? 64 : 80] = make_float4(decay, __bfloat162float(beta[t * kHeads + h]), 0, 0);
+    if constexpr (!kSeparateValues) row[81] = float4{};
   }
 }
 
@@ -111,7 +128,17 @@ __device__ __forceinline__ float Dot(const Part* x, const float* a) {
 }
 
 template <int kSteps>
-__device__ __forceinline__ void Prefetch(float4* dst, const float4* src, int start, int count) {
+__device__ __forceinline__ void Prefetch(float4* dst, const float4* src, int start, int count,
+                                         const float4* values, uint32_t value_stride) {
+  if constexpr (kSeparateValues) {
+    // Copy only this block's 32 BF16 columns per token into the end of the same stage.
+    static_assert(kSteps * kValueVectors <= kThreads);
+    const int t = threadIdx.x / kValueVectors;
+    if (t < kSteps && start + t < count) {
+      const auto* v = values + static_cast<uint64_t>(start + t) * value_stride + threadIdx.x % kValueVectors;
+      __pipeline_memcpy_async(dst + kSteps * kVectors + threadIdx.x, v, sizeof(float4));
+    }
+  }
   // A full stage needs no per-vector bounds check. Commit one group even for an empty tail.
   if (ROOST_SM == 86 && start <= count - kSteps) {
 #pragma unroll
@@ -130,15 +157,16 @@ __device__ __forceinline__ void Prefetch(float4* dst, const float4* src, int sta
   __pipeline_commit();
 }
 
-// Give the SM86 compiler room to keep several dependent updates in flight. The second
-// launch bound guides register allocation. Shared memory still limits resident blocks.
+// On SM86 both staging depths use at most two resident blocks per SM. Allow enough
+// registers for the unrolled updates without spilling the FP32 state.
 template <int kSteps>
 __global__ void
 #if ROOST_SM == 86
-__launch_bounds__(kThreads, 3)
+__maxnreg__(184)
 #endif
 Update(const float4* __restrict__ packed, float* __restrict__ pool, Bf16* __restrict__ output,
-       const int32_t* slots, const int32_t* cu, uint32_t n, int64_t pool_size, bool initial) {
+       const int32_t* slots, const int32_t* cu, uint32_t n, int64_t pool_size, bool initial,
+       const float4* values, uint32_t value_stride) {
   const int b = blockIdx.x / kBlocks, h = blockIdx.y;
   const int start = cu[b], end = cu[b + 1];
   if (start < 0 || end <= start || end > static_cast<int>(n)) {
@@ -164,9 +192,12 @@ Update(const float4* __restrict__ packed, float* __restrict__ pool, Bf16* __rest
 
   packed += (uint64_t{blockIdx.y} * n + start) * kVectors;
   output += static_cast<uint64_t>(start) * kRow + h * kDim + col;
-  __shared__ float4 stage[2][kSteps * kVectors];
+  if constexpr (kSeparateValues) {
+    values += static_cast<uint64_t>(start) * value_stride + h * (kDim / 8) + blockIdx.x % kBlocks * kValueVectors;
+  }
+  __shared__ float4 stage[2][kSteps * (kVectors + (kSeparateValues ? kValueVectors : 0))];
   static_assert(sizeof(stage) <= 48 * 1024);
-  Prefetch<kSteps>(stage[0], packed, 0, count);
+  Prefetch<kSteps>(stage[0], packed, 0, count, values, value_stride);
   auto advance = [&](int base, int side, int step) {
     const int t = base + step;
     const float4* row = stage[side] + step * kVectors;
@@ -177,11 +208,15 @@ Update(const float4* __restrict__ packed, float* __restrict__ pool, Bf16* __rest
       key[p] = {row[i], row[i + 16]};
       query[p] = {row[i + 32], row[i + 48]};
     }
-    const float decay = row[80].x, beta = row[80].y;
+    const float4 gates = row[kSeparateValues ? 64 : 80];
+    const float decay = gates.x, beta = gates.y;
+    const auto* v = kSeparateValues
+                        ? reinterpret_cast<const Bf16*>(stage[side] + kSteps * kVectors) + step * kBlockColumns + col % kBlockColumns
+                        : reinterpret_cast<const Bf16*>(row + 64) + col;
     float y[kColumns];
 #pragma unroll
     for (int j = 0; j < kColumns; ++j) {
-      const float value = __bfloat162float(reinterpret_cast<const Bf16*>(row + 64)[col + j]);
+      const float value = __bfloat162float(v[j]);
 #pragma unroll
       for (int i = 0; i < kRows; ++i) {
         a[j][i] = __fmul_rn(a[j][i], decay);
@@ -213,9 +248,9 @@ Update(const float4* __restrict__ packed, float* __restrict__ pool, Bf16* __rest
       // warps and finishes all reads of the opposite stage before we reuse that storage.
       __pipeline_wait_prior(0);
       __syncthreads();
-      Prefetch<kSteps>(stage[1 - side], packed, base + kSteps, count);
+      Prefetch<kSteps>(stage[1 - side], packed, base + kSteps, count, values, value_stride);
     } else {
-      Prefetch<kSteps>(stage[1 - side], packed, base + kSteps, count);
+      Prefetch<kSteps>(stage[1 - side], packed, base + kSteps, count, values, value_stride);
       __pipeline_wait_prior(1);
       __syncthreads();
     }
@@ -247,11 +282,13 @@ Update(const float4* __restrict__ packed, float* __restrict__ pool, Bf16* __rest
 }
 
 template <int kSteps>
-void LaunchUpdate(const RoostGatedDeltaRuleParams& p, const float4* packed, cudaStream_t s) {
+void LaunchUpdate(const RoostGatedDeltaRuleParams& p, const float4* packed, const Bf16* values,
+                  uint32_t value_stride, cudaStream_t s) {
   Update<kSteps><<<dim3(p.batch * kBlocks, kHeads), kThreads, 0, s>>>(
       packed, static_cast<float*>(p.state.address), static_cast<Bf16*>(p.output.address),
       static_cast<const int32_t*>(p.state_slots.address), static_cast<const int32_t*>(p.cu_seqlens.address),
-      p.tokens, p.state.length / kStateElems, p.use_initial_state != 0);
+      p.tokens, p.state.length / kStateElems, p.use_initial_state != 0,
+      reinterpret_cast<const float4*>(values), value_stride / 8);
 }
 
 // One warp for eight adjacent columns. A pair of lanes handles each row, keeping the FP32 pool
@@ -339,7 +376,23 @@ bool CanDecode(const RoostGatedDeltaRuleParams& p) {
          separate(p.cu_seqlens.address, 2 * sizeof(int32_t));
 }
 
-constexpr uint64_t Bytes(uint64_t tokens) { return tokens * kHeads * kVectors * sizeof(float4); }
+// Update can write output rows or state slots before another block reads its values.
+// Stage V if any such write can overlap the input or a row lacks float4 alignment.
+bool CanReadValues(const RoostGatedDeltaRuleParams& p, uint32_t stride) {
+  const auto src = reinterpret_cast<uintptr_t>(p.v.address);
+  if (src % alignof(float4) != 0 || stride % 8 != 0) {
+    return false;
+  }
+  const uint64_t elements = (uint64_t{p.tokens} - 1) * stride + kRow;
+  auto separate = [src, elements](const void* output, uint64_t count, uint64_t width) {
+    const auto dst = reinterpret_cast<uintptr_t>(output);
+    return src < dst ? (dst - src) / sizeof(Bf16) >= elements : (src - dst) / width >= count;
+  };
+  return separate(p.output.address, uint64_t{p.tokens} * kRow, sizeof(Bf16)) &&
+         separate(p.state.address, p.state.length, sizeof(float));
+}
+
+constexpr uint64_t Bytes(uint64_t tokens) { return tokens * kHeads * kReservedVectors * sizeof(float4); }
 
 }  // namespace roost_gdn_op::recurrent
 
@@ -375,21 +428,29 @@ extern "C" RoostStatus roost_gdn_cuda_run(RoostContext* ctx, const void* params,
     return ROOST_STATUS_OK;
   }
   constexpr int warps = kThreads / 32;
-  Pack<<<dim3((p.tokens + warps - 1) / warps, kHeads), kThreads, 0, s>>>(
-      static_cast<const Bf16*>(p.q.address), static_cast<const Bf16*>(p.k.address), static_cast<const Bf16*>(p.v.address),
+  const uint32_t groups = (p.tokens + warps - 1) / warps;
+  const dim3 grid = kSeparateValues ? dim3(groups * kHeads) : dim3(groups, kHeads);
+  const auto* v = static_cast<const Bf16*>(p.v.address);
+  const uint32_t vs = Stride(p.v_stride, kRow);
+  Bf16* staged = nullptr;
+  if (kSeparateValues && !CanReadValues(p, vs)) {
+    staged = reinterpret_cast<Bf16*>(packed + uint64_t{p.tokens} * kHeads * kVectors);
+  }
+  Pack<<<grid, kThreads, 0, s>>>(
+      static_cast<const Bf16*>(p.q.address), static_cast<const Bf16*>(p.k.address), v,
       static_cast<const float*>(p.g.address), static_cast<const Bf16*>(p.beta.address), packed, p.tokens,
-      Stride(p.q_stride, kRow), Stride(p.k_stride, kRow), Stride(p.v_stride, kRow), Scale(p));
+      Stride(p.q_stride, kRow), Stride(p.k_stride, kRow), vs, Scale(p), staged);
   ROOST_CHECK_CUDA(cudaGetLastError());
-  // A shorter stage reduces tail work on small prefills. On long inputs, eighteen
-  // steps amortize the barrier while both buffers still fit in 48 KiB.
-  if constexpr (ROOST_SM == 86) {
+  if constexpr (kSeparateValues) {
+    const auto* values = staged ? staged : v;
+    const uint32_t stride = staged ? kRow : vs;
     if (p.tokens < 512) {
-      LaunchUpdate<12>(p, packed, s);
+      LaunchUpdate<16>(p, packed, values, stride, s);
     } else {
-      LaunchUpdate<18>(p, packed, s);
+      LaunchUpdate<20>(p, packed, values, stride, s);
     }
   } else {
-    LaunchUpdate<4>(p, packed, s);
+    LaunchUpdate<4>(p, packed, nullptr, 0, s);
   }
   ROOST_CHECK_CUDA(cudaGetLastError());
   return ROOST_STATUS_OK;
