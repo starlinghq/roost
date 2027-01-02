@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using Starlings.Roost.Abi;
 using Starlings.Roost.Cuda;
 using Starlings.Roost.Kernels;
 using Starlings.Roost.Plans;
@@ -231,8 +232,76 @@ internal static unsafe class DecodeGpu
         Console.WriteLine("kernel launches: " + string.Join(", ", worker.Session.Launches.OrderBy(static v => v.Key).Select(static v => $"{v.Key}={v.Value}")));
         dump.Save(outPath);
         Console.WriteLine($"dump written to {outPath}");
+        if (failures == 0)
+        {
+            failures += CheckGreedyIds(model, options, manifest, Path.Combine(ckpt, Weights), locked, dump);
+        }
+
         Console.WriteLine(failures == 0 ? "PASS" : $"FAIL ({failures})");
         return failures == 0 ? 0 : 1;
+    }
+
+    // The traced run keeps all logits and uses CpuOps.Argmax. Replay through the normal serving path, which
+    // should download only ids with the new kernel and still work with a verified pre-Argmax library.
+    private static int CheckGreedyIds(ProbedQwen35EagerModel model, EagerWorkerOptions options, KernelManifest manifest, string path, LockedFile locked, Dump reference)
+    {
+        using var executor = new EagerStepExecutor(model, options with { KeepLogits = false }, manifest, path, locked);
+        if (executor.OpenDevice(0, new byte[16]) != Starlings.Roost.Transport.HandshakeReject.None ||
+            executor.LoadWeights() != Starlings.Roost.Transport.HandshakeReject.None)
+        {
+            Console.WriteLine("FAIL opening the id-only worker");
+            return 1;
+        }
+
+        var worker = executor.Worker!;
+        bool device = worker.Library.Kernels.Any(static k => k.Op == OpId.Argmax && k.VariantId == "argmax-roost");
+        var result = new byte[StepResultWriter.SizeFor(1, 1)];
+        ulong step = 0;
+        int checkedIds = 0;
+        foreach (var prompt in reference.Prompts)
+        {
+            for (int i = 0; i < prompt.Tokens.Length; i++)
+            {
+                int[] input = i == 0 ? prompt.Ids : [prompt.Tokens[i - 1]];
+                int offset = i == 0 ? 0 : prompt.Ids.Length + i - 1;
+                var blocks = Enumerable.Range(0, (offset + input.Length + model.BlockSize - 1) / model.BlockSize).ToArray();
+                var row = new TestSequence(1, input, offset, blocks, 0) { MaxNewTokensLeft = (uint)(prompt.Tokens.Length - i) };
+                if (i == 1)
+                {
+                    // This CUDA worker has no resident adapters. Switching unbound slots must leave base state intact.
+                    foreach (int slot in new[] { 0, 1, 0 })
+                    {
+                        var rejected = executor.Execute(PlanWriter.Write(++step, 2, row with { LoraSlot = slot }), result);
+                        if (rejected.Fault != FaultClass.Recoverable || (PlanRejection)rejected.ErrorCode != PlanRejection.Unsupported)
+                        {
+                            Console.WriteLine($"FAIL unbound LoRA slot {slot} was not refused as unsupported");
+                            return 1;
+                        }
+                    }
+                }
+
+                var outcome = executor.Execute(PlanWriter.Write(++step, 2, row), result);
+                if (outcome.Fault != FaultClass.None)
+                {
+                    Console.WriteLine($"FAIL id-only {prompt.Name} step {i}: {outcome.Fault} code {outcome.ErrorCode}");
+                    return 1;
+                }
+
+                var header = MemoryMarshal.Read<StepResultHeader>(result);
+                int token = MemoryMarshal.Read<int>(result.AsSpan((int)header.TokenIds.Offset));
+                if (header.StepId != step || header.TokenIds.Count != 1 || token != prompt.Tokens[i] || worker.LastOutput!.Logits is not null)
+                {
+                    Console.WriteLine($"FAIL id-only {prompt.Name} step {i}: token {token}, expected {prompt.Tokens[i]}");
+                    return 1;
+                }
+
+                checkedIds++;
+            }
+        }
+
+        long launches = worker.Session.Launches.GetValueOrDefault(OpId.Argmax);
+        Console.WriteLine($"id-only replay: {checkedIds} tokens matched host argmax, device variant present={device}, Argmax launches={launches}");
+        return launches == (device ? checkedIds : 0) ? 0 : 1;
     }
 
     private static Func<Starlings.Roost.DeviceSpan, long, float[]> ReadDevice(EagerWorker worker) => (span, elements) =>
