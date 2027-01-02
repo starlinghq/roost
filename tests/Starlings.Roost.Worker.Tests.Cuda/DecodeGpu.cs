@@ -338,7 +338,11 @@ internal static unsafe class DecodeGpu
         int expectedParallel = supported && worker.Session.ChosenVariants
             .Where(static v => v.Op == OpId.Gemm).All(static v => v.Variant == "gemm-cublaslt") ? 48 : 0;
         Console.WriteLine($"parallel decode projections={parallel}, expected={expectedParallel}");
+        int gates = worker.Session.CapturedParallelGates;
+        int expectedGates = expectedParallel == 48 ? 18 : 0;
+        Console.WriteLine($"parallel decode gates={gates}, expected={expectedGates}");
         return replays == expected && oracle.Session.DecodeReplays == 0 && accounted &&
+            gates == expectedGates && oracle.Session.CapturedParallelGates == 0 &&
             parallel == expectedParallel && oracle.Session.CapturedParallelProjections == 0 &&
             worker.Session.Launches[OpId.Embedding] == (long)step && worker.Session.Launches[OpId.PagedAttention] == 6 * (long)step ? 0 : 1;
     }

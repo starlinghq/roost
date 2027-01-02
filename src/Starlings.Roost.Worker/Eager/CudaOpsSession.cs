@@ -227,7 +227,7 @@ public sealed unsafe partial class CudaOpsSession : IDisposable
             Recording?.Count(kernel.Op);
         }
 
-        nint stream = Recording?.CaptureStream(kernel.VariantId, parameters, shapeKey) ?? Stream;
+        nint stream = Recording?.CaptureStream(kernel.VariantId, ref parameters, shapeKey) ?? Stream;
         fixed (T* p = &parameters)
         {
             if (kernel.Workspace == 0)
