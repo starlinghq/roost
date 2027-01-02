@@ -37,7 +37,12 @@ public readonly unsafe partial struct CudaOps
             L2NormQk = a.L2NormQk ? 1u : 0u,
             Scale = a.Scale,
         };
-        var kernel = s.Kernel(OpId.GatedDeltaRule, a.DType, preferred: table != 0 ? ChunkVariant : RecurrentVariant);
+        // The native recurrent kernel packs each token into 20,992 bytes of scratch. Keep AOT for
+        // short continuations, decode, packed batches and lengths outside the verified prefill range.
+        string recurrent = a.Batch == 1 && a.Tokens is >= 32 and <= 16384 && a.DType == DType.BF16
+            ? s.RecurrentPrefillVariant ?? RecurrentVariant
+            : RecurrentVariant;
+        var kernel = s.Kernel(OpId.GatedDeltaRule, a.DType, preferred: table != 0 ? ChunkVariant : recurrent);
 
         // All layers see the same packed sequence boundaries. Replan on the next step, reusing one
         // growable workspace across lengths. The recurrent variant has no plan.

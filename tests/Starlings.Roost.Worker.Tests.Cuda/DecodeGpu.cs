@@ -358,7 +358,14 @@ internal static unsafe class DecodeGpu
         bool decode = session.ChosenVariants.Any(static v => v.Variant == "gated-delta-rule-recurrent-aot");
         bool original = reference.Worker!.Session.ChosenVariants.All(static v => v.Variant != "gated-delta-rule-chunk-aot");
         Console.WriteLine($"chunked prefill: 8 IDs matched, chunk={chunk}, recurrent decode={decode}, reference stayed recurrent={original}");
-        return chunk && decode && original ? 0 : 1;
+        const string Native = "gated-delta-rule-recurrent-cuda";
+        var defaults = reference.Worker!.Session;
+        bool expected = defaults.Sm == 86 && reference.Worker.Library.Kernels.Any(static k => k.VariantId == Native);
+        bool native = defaults.ChosenVariants.Any(static v => v.Variant == Native);
+        bool aot = defaults.ChosenVariants.Any(static v => v.Variant == "gated-delta-rule-recurrent-aot");
+        bool optIn = session.ChosenVariants.All(static v => v.Variant != Native);
+        Console.WriteLine($"native recurrent prefill={native}, expected={expected}, AOT decode={aot}, chunk opt-in preserved={optIn}");
+        return chunk && decode && original && native == expected && aot && optIn ? 0 : 1;
     }
 
     private static Func<Starlings.Roost.DeviceSpan, long, float[]> ReadDevice(EagerWorker worker) => (span, elements) =>
