@@ -48,6 +48,9 @@ internal static unsafe class GdnCases
             r.Check(cuda.ParamsStructSize == x.ParamsStructSize && cuda.Flags == x.Flags, "gdn/cuda/abi", "same params and flags as recurrent AOT");
             CompareRecurrent(lib, r, stream, x, cuda, [1], strided: true, init: true, scale: 0);
             CompareRecurrent(lib, r, stream, x, cuda, [1], strided: false, init: false, scale: 0.125f);
+            // Exercise the stage boundary and both sides of the buffer swap with nonzero offsets.
+            CompareRecurrent(lib, r, stream, x, cuda, [7, 8, 9, 0, 15, 16, 17], strided: true, init: true, scale: 0);
+            CompareRecurrent(lib, r, stream, x, cuda, [31, 32, 33], strided: false, init: false, scale: 0.125f);
             CompareRecurrent(lib, r, stream, x, cuda, [4097], strided: true, init: true, scale: 0);
             CompareRecurrent(lib, r, stream, x, cuda, [3, 4, 0, 5, 64, 513], strided: false, init: false, scale: 0.125f);
             Case(lib, r, stream, cuda, "cuda/packed, strided, strong decay", [17, 0, 64, 1], strided: true, init: true, decay: 2.5, seed: 35);
