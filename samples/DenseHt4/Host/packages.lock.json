@@ -6,7 +6,7 @@
         "type": "Direct",
         "requested": "[0.7.0-preview.3, 0.7.0-preview.3]",
         "resolved": "0.7.0-preview.3",
-        "contentHash": "Ws7P+xtTpXcqFTDz/VG6PwPJ5EJt4aDpEru13S43TeocWwEd/OQ4f4jUOyVVhKYeDgJN+qOdzjRFjOlarhKEWA=="
+        "contentHash": "EMMLP8B3hUKzK5lNQqXvhAM0wIpp6K494/Pn+rhissmW7yKLpyePKuytR00+8cqZiSg30sMqcTw6crueqEbdqw=="
       },
       "Microsoft.Extensions.AI.Abstractions": {
         "type": "Transitive",

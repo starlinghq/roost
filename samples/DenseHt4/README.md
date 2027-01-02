@@ -136,9 +136,16 @@ SmolLM2 added explanation on the long prompt. The three models also wrapped Pyth
 [bench_gemma.py](bench_gemma.py) sends the same synthetic coding and log-analysis workload to a running loopback endpoint. Use two separate runs on the same otherwise idle GPU. Use the same pinned Google QAT checkpoint, four sequences, a 4,608-token context, greedy decoding and the default non-thinking Gemma template. Disable prefix caching. The Roost host uses the converted weights. A reference server such as vLLM 0.36.0 uses the original checkpoint.
 
 ```bash
-python3 samples/DenseHt4/bench_gemma.py 18761 my-gemma > roost.jsonl
+python3 samples/DenseHt4/bench_gemma.py 18762 gemma4 > roost.jsonl
 # After stopping Roost and starting the reference server on the leased GPU
-python3 samples/DenseHt4/bench_gemma.py 18762 my-gemma > reference.jsonl
+python3 samples/DenseHt4/bench_gemma.py 18763 gemma4 > reference.jsonl
+```
+
+For example, with vLLM 0.36.0 available in a separate environment, expose only the leased GPU and start the reference server with the following options. Set `SOURCE` to the original local checkpoint.
+
+```bash
+HF_HUB_OFFLINE=1 vllm serve "$SOURCE" --served-model-name gemma4 --host 127.0.0.1 --port 18763 \
+  --max-model-len 4608 --max-num-seqs 4 --gpu-memory-utilization 0.88 --no-enable-prefix-caching --seed 1
 ```
 
 The client excludes startup, warms up at each length and measures five streamed responses each at 38, 1,025 and 4,096 prompt tokens. It checks the input counts and requires 65 output tokens for timing. Time to first content begins before the HTTP request. Decode speed counts the remaining 64 tokens through the end of the stream. Three four-client trials include prompt processing in the aggregate rate.

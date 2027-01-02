@@ -249,24 +249,46 @@ internal sealed partial class DenseExecutor(Settings settings) : IStepExecutor
         {
             int length = string.IsNullOrEmpty(_mediaRoot) ? -1 :
                 tokens.IndexOfAny(GemmaMedia.ImageToken, GemmaMedia.VideoToken, GemmaMedia.AudioToken);
-            if (slot.Current == null && length != 0)
-            {
-                int count = length < 0 ? tokens.Length : length;
-                Span<float> output = count == tokens.Length ? logits : [];
-                _amd?.Forward(tokens[..count], output);
-                _nvidia?.Forward(tokens[..count], output);
-                tokens = tokens[count..];
-                continue;
-            }
-
             if (slot.Current == null)
             {
-                if (!slot.Items.TryDequeue(out var item) || item.Kind != tokens[0])
+                if (length < 0)
+                {
+                    _amd?.Forward(tokens, logits);
+                    _nvidia?.Forward(tokens, logits);
+                    break;
+                }
+
+                if (!slot.Items.TryDequeue(out var item) || item.Kind != tokens[length])
                 {
                     return false;
                 }
 
                 slot.Current = item.Prepare();
+                int end = length + slot.Current.Count;
+                if (end <= tokens.Length)
+                {
+                    if (tokens[length..end].ContainsAnyExcept(slot.Current.Token))
+                    {
+                        return false;
+                    }
+
+                    var rest = tokens[end..];
+                    int next = rest.IndexOfAny(GemmaMedia.ImageToken, GemmaMedia.VideoToken, GemmaMedia.AudioToken);
+                    var suffix = next < 0 ? rest : rest[..next];
+                    Span<float> output = next < 0 ? logits : [];
+                    _amd?.ForwardMedia(tokens[..length], slot.Current, suffix, output);
+                    _nvidia?.ForwardMedia(tokens[..length], slot.Current, suffix, output);
+                    tokens = rest[suffix.Length..];
+                    slot.Current = null;
+                    continue;
+                }
+
+                if (length > 0)
+                {
+                    _amd?.Forward(tokens[..length], []);
+                    _nvidia?.Forward(tokens[..length], []);
+                    tokens = tokens[length..];
+                }
             }
 
             int n = Math.Min(tokens.Length, slot.Current.Count - slot.Deferred);
