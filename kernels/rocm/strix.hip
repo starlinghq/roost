@@ -259,7 +259,17 @@ __device__ inline void dense_window(Ht4Params p, unsigned first = 0) {
             #pragma unroll
             for (unsigned r = 0; r < Rows; ++r) {
                 unsigned pos = Tail && row+r >= p.rows ? p.rows-row-1 : r;
-                F4 x = read4(input + pos*p.k + t*16 + u);
+                F4 x;
+                if constexpr (Rows >= 4) {
+                    // Both addresses are uniform across the wave. For wider
+                    // windows this takes pressure off vector memory loads.
+                    const float* bcast = p.rotated + Index(row+pos)*p.k + t*16 + u;
+                    F4 low = read4(bcast);
+                    F4 high = read4(bcast + 8);
+                    x = lane < 16 ? low : high;
+                } else {
+                    x = read4(input + pos*p.k + t*16 + u);
+                }
                 lo[r] = fmaf(a, x[0], lo[r]);
                 hi[r] = fmaf(b, x[1], hi[r]);
                 lo[r] = fmaf(c, x[2], lo[r]);
@@ -302,9 +312,9 @@ __device__ inline unsigned bundle_size(Ht4Params p, unsigned mask) {
 }
 
 template<bool Gate, unsigned Rows, bool Fixed = false>
-__device__ inline void ht4_group(Ht4Params p, unsigned mask) {
+__device__ inline void ht4_group(Ht4Params p, unsigned mask, unsigned route = blockIdx.z) {
     unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-    unsigned expert = unsigned(p.experts[blockIdx.z]);
+    unsigned expert = unsigned(p.experts[route]);
     if (expert >= p.count) return;
     if constexpr (Fixed) {
         p.k = Gate ? 2048 : 512;
@@ -328,15 +338,15 @@ __device__ inline void ht4_group(Ht4Params p, unsigned mask) {
     #pragma unroll
     for (unsigned r=0; r<Rows; ++r) {
         if (p.rows >= 8 && p.rows <= 128) {
-            ids[r] = r && r < bundle_size(p,mask) ? (mask >> (10*r-8)) & 1023 : blockIdx.z;
+            ids[r] = r && r < bundle_size(p,mask) ? (mask >> (10*r-8)) & 1023 : route;
         } else if (wide_plan(p)) {
-            ids[r] = mask ? (mask & 255)-1 : blockIdx.z;
+            ids[r] = mask ? (mask & 255)-1 : route;
             mask >>= 8;
         } else {
-            ids[r] = mask ? (blockIdx.z & ~31u) + __builtin_ctz(mask) : blockIdx.z;
+            ids[r] = mask ? (route & ~31u) + __builtin_ctz(mask) : route;
             mask &= mask-1;
         }
-        if (ids[r] >= gridDim.z) return;
+        if (ids[r] >= p.rows*8) return;
         input[r] = (Gate ? ids[r]/8 : ids[r])*p.k + (lane >= 16 ? 8 : 0);
     }
     float lo[Rows] = {}, hi[Rows] = {};
@@ -370,7 +380,7 @@ __device__ inline void ht4_group(Ht4Params p, unsigned mask) {
     for (unsigned r=0; r<Rows; ++r) {
         float dot = lo[r]+hi[r];
         dot += __shfl_xor(dot,16,32);
-        if (lane<16 && (!r || ids[r]!=blockIdx.z)) {
+        if (lane<16 && (!r || ids[r]!=route)) {
             Index off = (Index(ids[r])*p.splits + blockIdx.y)*p.n;
             p.partial[off + band*128 + wave*16 + lane] = dot;
         }
@@ -380,11 +390,11 @@ __device__ inline void ht4_group(Ht4Params p, unsigned mask) {
 // Specialize the two Qwen4 expert shapes. Preserve the word and FMA order
 // within each partial sum while issuing two independent tile reads together.
 template<bool Gate>
-__device__ inline void verifier_group(Ht4Params p, unsigned mask) {
+__device__ inline void verifier_group(Ht4Params p, unsigned mask, unsigned route = blockIdx.z) {
     unsigned n = bundle_size(p,mask);
-    if (n==1) ht4_group<Gate,1,true>(p,mask);
-    else if (n==2) ht4_group<Gate,2,true>(p,mask);
-    else ht4_group<Gate,4,true>(p,mask);
+    if (n==1) ht4_group<Gate,1,true>(p,mask,route);
+    else if (n==2) ht4_group<Gate,2,true>(p,mask,route);
+    else ht4_group<Gate,4,true>(p,mask,route);
 }
 
 extern "C" __global__ void ht4_verify_group(Ht4Params p) {
@@ -484,3 +494,35 @@ extern "C" __global__ void ht4_scatter(Joint j) {
             a[r] * 0.08838834764831844f * float(s.right[col]);
     }
 }
+
+// The shared expert has the same output dimensions and split count
+// as one routed expert. Give it the first one or two grid planes.
+struct ExpertGrid {
+    Ht4Params p;
+    const unsigned *gate, *up;
+    float* shared;
+};
+static_assert(sizeof(ExpertGrid) == 128);
+
+template<bool Gate>
+__device__ inline void stack_experts(ExpertGrid grid) {
+    auto p = grid.p;
+    unsigned routes = p.rows * 8;
+    unsigned shared = (p.rows+3)/4;
+    if (blockIdx.z >= shared) {
+        unsigned route = blockIdx.z - shared;
+        unsigned mask = p.groups[route];
+        if (mask) verifier_group<Gate>(p,mask,route);
+        return;
+    }
+    p.packed = Gate && blockIdx.x >= 4 ? grid.up : grid.gate;
+    p.bands = Gate ? 4 : 16;
+    p.rotated = grid.shared;
+    p.partial += routes*8192;
+    p.k = Gate ? 2048 : 512;
+    p.n = Gate ? 1024 : 2048;
+    p.splits = Gate ? 8 : 4;
+    dense_window<4,false,true>(p,Gate && blockIdx.x >= 4 ? 4 : 0);
+}
+extern "C" __global__ void ht4_gate_grid(ExpertGrid g) { stack_experts<true>(g); }
+extern "C" __global__ void ht4_down_grid(ExpertGrid g) { stack_experts<false>(g); }

@@ -186,7 +186,7 @@ internal static class Ht4Tests
         })
         {
             var matrix = gpu.LoadHt4(file, name);
-            if (matrix.InterleavedBands != (!matrix.GateUp && name != "lm_head"))
+            if (matrix.InterleavedBands != !matrix.GateUp)
             {
                 throw new InvalidDataException($"Unexpected tile order for {name}.");
             }
@@ -222,6 +222,13 @@ internal static class Ht4Tests
             }
 
             RunMatrix(gpu, file, table, name, matrix, 1);
+            if (name == "lm_head")
+            {
+                var prefix = matrix with { N = 1024 };
+                RunMatrix(gpu, file, table, name, prefix, 1);
+                CheckDraftIndex(gpu, prefix);
+            }
+
             if (matrix.Experts > 1 || name == "layers.0.linear_attn.in_proj_qkv")
             {
                 foreach (int rows in new[] { 2, 3, 4, 5, 6, 7, 8, 15, 28, 31 })
@@ -235,6 +242,80 @@ internal static class Ht4Tests
                 }
             }
         }
+    }
+
+    // Exercise eight interleaved candidate groups against the packed projection.
+    private static void CheckDraftIndex(HipSession gpu, Ht4Matrix prefix)
+    {
+        const int Tokens = 1024, Width = 2048;
+        var rng = new Random(87);
+        float[] x = [.. Enumerable.Range(0, Width).Select(_ => rng.NextSingle() - 0.5f)];
+        DeviceSpan Buffer(int n) => gpu.Allocate((ulong)n, DType.F32);
+        var input = Buffer(Width);
+        var projected = Buffer(Tokens);
+        var vectors = Buffer(Tokens * Width / 2);
+        var bits = Buffer(Tokens * Width / 32);
+        var query = Buffer(Width);
+        var planes = Buffer(64 * 6);
+        var scores = Buffer(Tokens);
+        var selected = gpu.Allocate(8, DType.I32);
+        var reranked = Buffer(8);
+        gpu.Upload<float>(input, x);
+        gpu.Project(prefix, input, projected, query, scores, 1);
+        gpu.Enqueue(gpu.Lookup("head_decode"), Tokens / 128, Width / 8,
+            new Qwen4.Step { A = prefix.Packed.Address, C = vectors.Address, X = Qwen4.Vocab / 128 });
+        gpu.Enqueue(gpu.Lookup("head_index"), Tokens, 1, new Qwen4.Step { A = vectors.Address, B = bits.Address });
+        gpu.Enqueue(gpu.Lookup("head_query"), 2, 1, new Qwen4.Step
+        {
+            A = input.Address, B = prefix.Left.Address, C = query.Address, D = planes.Address,
+        });
+        gpu.Enqueue(gpu.Lookup("head_screen"), Tokens / 8, 1, new Qwen4.Step
+        {
+            A = bits.Address, B = planes.Address, C = prefix.Right.Address, D = scores.Address,
+        });
+        gpu.Enqueue(gpu.Lookup("head_select"), 1, 1, new Qwen4.Step { A = scores.Address, B = selected.Address, X = 8 });
+        gpu.Enqueue(gpu.Lookup("head_rerank"), 1, 1, new Qwen4.Step
+        {
+            A = vectors.Address, B = query.Address, C = prefix.Right.Address, D = selected.Address, E = reranked.Address, X = Tokens,
+        });
+
+        float[] full = new float[Tokens], screen = new float[Tokens], compact = new float[8];
+        int[] ids = new int[8];
+        gpu.Download<float>(projected, full);
+        gpu.Download<float>(scores, screen);
+        gpu.Download<float>(reranked, compact);
+        gpu.Download<int>(selected, ids);
+        double error = 0, norm = 0;
+        for (int i = 0; i < ids.Length; ++i)
+        {
+            int best = i;
+            for (int j = i; j < Tokens; j += 8)
+            {
+                if (screen[j] > screen[best])
+                {
+                    best = j;
+                }
+            }
+
+            if (ids[i] != best || !float.IsFinite(screen[best]))
+            {
+                throw new InvalidDataException($"Draft index group {i} selected {ids[i]} instead of {best}.");
+            }
+
+            double delta = compact[i] - full[best];
+            error += delta * delta;
+            norm += full[best] * full[best];
+        }
+
+        // Half storage affects only this approximate draft. The serial
+        // target checks above still use the original fp32 error limits.
+        double relative = Math.Sqrt(error / norm);
+        if (!(relative < 0.002))
+        {
+            throw new InvalidDataException($"Draft reranking relative error {relative:E4}.");
+        }
+
+        Console.WriteLine($"PASS: draft groups and reranking, relative error {relative:E4}.");
     }
 
     private static void RunMatrix(HipSession gpu, HgnFile file, float[] table, string name, Ht4Matrix matrix, int rows, bool tiles = false)
