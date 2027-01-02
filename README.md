@@ -6,6 +6,7 @@ Roost is a C# inference engine for running language models behind an OpenAI-comp
 
 | I want to… | Start here |
 | --- | --- |
+| Convert and serve a local Qwen2, Qwen3 or Llama checkpoint | [Dense HT4 on AMD or NVIDIA](samples/DenseHt4/README.md) |
 | Run a local text server on AMD Strix Halo | [Strix Halo setup and first request](samples/StrixHalo/README.md) |
 | Try a .NET chat client on NVIDIA | [ChatConsole](samples/ChatConsole) and [CUDA kernel build](kernels/README.md) |
 | Build the main server or its container | [Deployment guide](deploy/README.md) |

@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net10.0": {
+      "Starlings.Runtime.Cuda": {
+        "type": "Direct",
+        "requested": "[0.7.0-preview.2, 0.7.0-preview.2]",
+        "resolved": "0.7.0-preview.2",
+        "contentHash": "wrGhzmSRwD+d5Tj3Q8+hWXXUtvsBmWnvbAFF0we1OclfB2t4ulBlla//lRsCFaXMJ1ZE3lF3wv3AmXJCwKMWrg==",
+        "dependencies": {
+          "Starlings.Quantization": "[0.7.0-preview.2]",
+          "Starlings.Weights": "[0.7.0-preview.2]"
+        }
+      },
+      "Starlings.Runtime.Rocm": {
+        "type": "Direct",
+        "requested": "[0.7.0-preview.2, 0.7.0-preview.2]",
+        "resolved": "0.7.0-preview.2",
+        "contentHash": "KOKyIEc1nRPfX/KybL4e9S8WXH/9I/PKRuhngKeJjNV2ITghZb56EQRBitH1qQqfCMOBHMWlma5G2N/WzB95lA==",
+        "dependencies": {
+          "Starlings.Quantization": "[0.7.0-preview.2]",
+          "Starlings.Weights": "[0.7.0-preview.2]"
+        }
+      },
+      "Starlings.Acquisition": {
+        "type": "Transitive",
+        "resolved": "0.5.0",
+        "contentHash": "uumCQFZdIGVadf/iUw3pFUaL2wuGIwwRT9eoAVMm3i8AZJrE8McgS5HZpspw209lmbo+FliyzxJICXyJemy9vg=="
+      },
+      "Starlings.Quantization": {
+        "type": "Transitive",
+        "resolved": "0.7.0-preview.2",
+        "contentHash": "VlES7T6+J7rRB404y72zH33apHXgWItQUKh/oHVmSSquSkNP67AQRxV96uDpWF/f3zzebfOaV5JR9zO7fuHEuw=="
+      },
+      "Starlings.Weights": {
+        "type": "Transitive",
+        "resolved": "0.7.0-preview.2",
+        "contentHash": "mVUn7Mz4UdcBBODobjlj2twTjz6BTvNrOxzybCDGVd8R69zS4fRgCVaindNPERUVrgxJACuutqHNRuv/jG4oTQ=="
+      },
+      "Tomlyn": {
+        "type": "Transitive",
+        "resolved": "2.10.1",
+        "contentHash": "ykjOY3IpYmC4SpPcAZRTl/w2jTmhPMDydHq8xcV7tTBAQ22nKBsOkPqauIrZlMjHm03cmKfV23UOPscKp+J4Og=="
+      },
+      "starlings.roost.abstractions": {
+        "type": "Project"
+      },
+      "starlings.roost.cuda": {
+        "type": "Project"
+      },
+      "starlings.roost.engine": {
+        "type": "Project",
+        "dependencies": {
+          "Starlings.Roost.Abstractions": "[0.0.0-dev, )"
+        }
+      },
+      "starlings.roost.kernels": {
+        "type": "Project",
+        "dependencies": {
+          "Starlings.Acquisition": "[0.5.0, 0.5.0]",
+          "Starlings.Roost.Abstractions": "[0.0.0-dev, )",
+          "Tomlyn": "[2.10.1, 2.10.1]"
+        }
+      },
+      "starlings.roost.ops": {
+        "type": "Project",
+        "dependencies": {
+          "Starlings.Roost.Abstractions": "[0.0.0-dev, )"
+        }
+      },
+      "starlings.roost.worker": {
+        "type": "Project",
+        "dependencies": {
+          "Starlings.Roost.Abstractions": "[0.0.0-dev, )",
+          "Starlings.Roost.Cuda": "[0.0.0-dev, )",
+          "Starlings.Roost.Kernels": "[0.0.0-dev, )",
+          "Starlings.Roost.Ops": "[0.0.0-dev, )",
+          "Starlings.Roost.WorkerHost": "[0.0.0-dev, )",
+          "Tomlyn": "[2.10.1, 2.10.1]"
+        }
+      },
+      "starlings.roost.workerhost": {
+        "type": "Project",
+        "dependencies": {
+          "Starlings.Roost.Abstractions": "[0.0.0-dev, )",
+          "Starlings.Roost.Engine": "[0.0.0-dev, )"
+        }
+      }
+    }
+  }
+}
