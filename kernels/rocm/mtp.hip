@@ -38,6 +38,21 @@ extern "C" __global__ void mtp_linear(Step p) {
     if (!(threadIdx.x & 31)) p.c[row*p.y+j] = value;
 }
 
+// One wave transposes 256 four-bit codes in place. Each lane reads
+// one original word before any writes, then gathers columns lane+32*t.
+// Leave the leading codebook and the trailing scales untouched.
+extern "C" __global__ void mtp_repack(unsigned* ptr) {
+    unsigned lane = threadIdx.x & 31;
+    unsigned* words = ptr + 16 + (ix()/32)*32;
+    unsigned source = words[lane], packed = 0;
+    #pragma unroll
+    for (unsigned t=0; t<8; ++t) {
+        unsigned bits = __shfl(source, 4*t + lane/8, 32);
+        packed |= ((bits >> (4*(lane&7))) & 15) << (4*t);
+    }
+    words[lane] = packed;
+}
+
 template<unsigned K, unsigned N>
 __device__ inline void mtp_routed(Step p) {
     unsigned r = blockIdx.y, j = ix()/32, lane = threadIdx.x & 31;
@@ -46,9 +61,22 @@ __device__ inline void mtp_routed(Step p) {
     const float* x = p.a + (K == 2048 ? r : (8*r + j/N))*K;
     unsigned base = (expert*N + j%N)*K;
     float s = 0.f;
-    #pragma unroll 8
-    for (unsigned i = lane; i < K; i += 32)
-        s = fmaf(x[i], q4c(p.b,base+i,256*K*N), s);
+    auto codes = reinterpret_cast<const unsigned char*>(p.b + 16);
+    auto scales = reinterpret_cast<const _Float16*>(codes + 256*K*N/2);
+    // Replicate the 16-entry table once per half wave. Every
+    // iteration loads a single word of codes and eight shared scales.
+    float entry = p.b[lane & 15];
+    #pragma unroll 2
+    for (unsigned i = 0; i < K; i += 256) {
+        unsigned bits = reinterpret_cast<const unsigned*>(codes+(base+i)/2)[lane];
+        MixScales scale = *reinterpret_cast<const MixScales*>(scales+(base+i)/32);
+        #pragma unroll
+        for (unsigned t=0; t<8; ++t) {
+            unsigned code = (bits >> (4*t)) & 15;
+            float value = __shfl(entry, code, 32)*float(scale[t]);
+            s = fmaf(x[i+32*t+lane], value, s);
+        }
+    }
     s = wave_sum(s);
     if (!lane) p.c[r*8*N+j] = s;
 }

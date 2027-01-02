@@ -1,4 +1,4 @@
-// The non-attention, non-Gemm M0 ops (R-017): RmsNorm, QkNorm, Rope, SiluAndMul, Embedding, CacheWrite and CacheCopy.
+// The non-attention, non-Gemm M0 ops: RmsNorm, QkNorm, Rope, SiluAndMul, Embedding, CacheWrite, CacheCopy and Argmax.
 //
 // RmsNorm and QkNorm are FlashInfer's norm::RMSNorm and norm::QKRMSNorm, unmodified. SiluAndMul is FlashInfer's
 // act_and_mul_kernel with a launcher written here (FlashInfer generates its launcher from a Python template, S2). Rope,
@@ -13,7 +13,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
+#include <climits>
 #include <numeric>
 
 #include <flashinfer/activation.cuh>
@@ -478,9 +480,79 @@ RoostStatus CacheCopyRun(RoostContext*, const void* params, const RoostWorkspace
   });
 }
 
+// ---- Argmax --------------------------------------------------------------------------------------------------------
+
+// CpuOps skips NaNs, chooses the lowest index on ties (including signed zero) and returns 0 for an all-NaN row.
+// An invalid lane loses even to a real -infinity. No floating-point arithmetic is needed.
+struct Winner {
+  float value;
+  int index;
+
+  __device__ void Consider(float x, int i) {
+    if (x > value || (x == value && i < index)) {
+      value = x;
+      index = i;
+    }
+  }
+
+  __device__ void ReduceWarp() {
+    for (int offset = 16; offset > 0; offset /= 2) {
+      const float x = __shfl_down_sync(0xffffffff, value, offset);
+      const int i = __shfl_down_sync(0xffffffff, index, offset);
+      Consider(x, i);
+    }
+  }
+};
+
+// One block per row, one partial winner per warp. The first warp reduces all 32 partials.
+constexpr int kArgmaxThreads = 32 * 32;
+
+__global__ void ArgmaxKernel(const float* logits, int32_t* ids, uint32_t vocab, uint32_t stride) {
+  __shared__ Winner partial[32];
+  const float* row = logits + static_cast<uint64_t>(blockIdx.x) * stride;
+  Winner best{-CUDART_INF_F, INT_MAX};
+  for (uint32_t i = threadIdx.x; i < vocab; i += kArgmaxThreads) {
+    best.Consider(row[i], static_cast<int>(i));
+  }
+  best.ReduceWarp();
+  if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = best;
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    best = partial[threadIdx.x];
+    best.ReduceWarp();
+    if (threadIdx.x == 0) ids[blockIdx.x] = best.index == INT_MAX ? 0 : best.index;
+  }
+}
+
+RoostStatus ArgmaxRun(const void* params, void* stream) {
+  constexpr char kOp[] = "Argmax";
+  if (auto s = CheckHeader(params, sizeof(RoostArgmaxParams), kOp)) return s;
+  const auto& p = *static_cast<const RoostArgmaxParams*>(params);
+  return Guarded(kOp, [&]() -> RoostStatus {
+    if (p.reserved0 != 0) return Fail(ROOST_STATUS_INVALID_ARGUMENT, "Argmax: reserved0 must be zero");
+    if (p.rows == 0) return ROOST_STATUS_OK;
+    const uint32_t stride = p.stride ? p.stride : p.vocab;
+    if (p.vocab == 0 || p.vocab > INT_MAX || p.rows > INT_MAX || stride < p.vocab) {
+      return Fail(ROOST_STATUS_INVALID_ARGUMENT, "Argmax: invalid rows, vocab or stride");
+    }
+    const uint64_t count = static_cast<uint64_t>(p.rows - 1) * stride + p.vocab;
+    if (auto s = CheckSpan(p.logits, ROOST_DTYPE_F32, count, kOp, "logits")) return s;
+    if (auto s = CheckSpan(p.ids, ROOST_DTYPE_I32, p.rows, kOp, "ids")) return s;
+    if (!Aligned(p.logits.address, 4) || !Aligned(p.ids.address, 4)) {
+      return Fail(ROOST_STATUS_INVALID_ARGUMENT, "Argmax: logits and ids must be 4-byte aligned");
+    }
+    ArgmaxKernel<<<p.rows, kArgmaxThreads, 0, ToStream(stream)>>>(
+        static_cast<const float*>(p.logits.address), static_cast<int32_t*>(p.ids.address), p.vocab, stride);
+    return FromCuda(cudaGetLastError());
+  });
+}
+
 }  // namespace roost_m0
 
 extern "C" {
+RoostStatus roost_argmax_run(RoostContext*, const void* p, const RoostWorkspace*, void* s) {
+  return roost_m0::ArgmaxRun(p, s);
+}
 RoostStatus roost_rms_norm_run(RoostContext* c, const void* p, const RoostWorkspace* w, void* s) {
   return roost_m0::RmsNormRun(c, p, w, s);
 }

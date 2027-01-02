@@ -576,6 +576,24 @@ bytes = 4425616
 # END binaries lm-head-cublaslt
 
 [[ops]]
+op = "Argmax"
+
+[[ops.variants]]
+id = "argmax-roost"
+source = "roost"
+flags = ["deterministic", "batch_invariant"]
+
+[ops.variants.constraints]
+sm_min = 80
+act_dtypes = ["f32"]
+layouts = ["row_major"]
+min_alignment = 4
+
+# Only newly built libraries include Argmax. record_digests.py fills this block for each rebuilt SM.
+# BEGIN binaries argmax-roost
+# END binaries argmax-roost
+
+[[ops]]
 op = "CacheWrite"
 
 [[ops.variants]]
