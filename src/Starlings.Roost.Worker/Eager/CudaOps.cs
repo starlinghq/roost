@@ -189,8 +189,17 @@ public readonly unsafe partial struct CudaOps : IRoostOps
             ShapeBucket = bucket,
         };
         long key = HashCode.Combine(a.N, a.K, bucket, a.TransposeB, (int)a.DType, (int)a.WeightDType, a.Bias.Address != 0);
-        s.Launch(s.Kernel(OpId.Gemm, a.DType, weight: a.WeightDType), ref p, PlanScope.PerShape, key);
+        var kernel = s.Kernel(OpId.Gemm, a.DType, weight: a.WeightDType, preferred: PreferredGemmVariant(s.Sm, a, bucket));
+        s.Launch(kernel, ref p, PlanScope.PerShape, key);
     }
+
+    // One live row in a larger bucket must retain the bucket's cuBLASLt reduction. The
+    // optional variant checks its pinned plan in native code before specializing a shape.
+    internal static string? PreferredGemmVariant(int sm, in GemmArgs a, uint bucket) =>
+        sm == 86 && a.M == 1 && bucket == 1 && a.DType == DType.BF16 && a.WeightDType == DType.BF16 &&
+        a.TransposeB && a.Alpha == 1f && a.Beta == 0f && a.Bias.Address == 0
+            ? "gemm-decode-cuda"
+            : null;
 
     /// <inheritdoc/>
     public static void Embedding(in EmbeddingArgs a)
