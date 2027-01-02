@@ -53,6 +53,9 @@ internal static unsafe class GdnCases
             CompareRecurrent(lib, r, stream, x, cuda, [8, 9, 10, 0, 17, 18, 19], strided: true, init: false, scale: 0.125f);
             CompareRecurrent(lib, r, stream, x, cuda, [26, 27, 28, 35, 36, 37], strided: false, init: true, scale: 0, oddValueStride: true);
             CompareRecurrent(lib, r, stream, x, cuda, [31, 32, 33], strided: false, init: false, scale: 0.125f);
+            // Check both shared buffers after reuse, including a partial final stage and an empty sequence.
+            CompareRecurrent(lib, r, stream, x, cuda, [47, 48, 49, 0, 63, 64, 65], strided: true, init: true, scale: 0.125f);
+            CompareRecurrent(lib, r, stream, x, cuda, [15, 16, 17, 31, 32, 33], strided: false, init: false, scale: 0, oddValueStride: true);
             CompareRecurrent(lib, r, stream, x, cuda, [4097], strided: true, init: true, scale: 0);
             CompareRecurrent(lib, r, stream, x, cuda, [3, 4, 0, 5, 64, 513], strided: false, init: false, scale: 0.125f);
             Case(lib, r, stream, cuda, "cuda/packed, strided, strong decay", [17, 0, 64, 1], strided: true, init: true, decay: 2.5, seed: 35);
