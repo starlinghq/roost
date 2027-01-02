@@ -71,9 +71,11 @@ internal static unsafe class GraphCase
         using var poolV = x.V.Clone();
         Step(sync: true);
         using var eager = Ctx.Fetch(o);
+        using var eagerK = Ctx.Fetch(k);
         void Restore()
         {
-            kSave.Up();
+            // RoPE rotates k in place. Restore the allocation bound to both Rope and CacheWrite.
+            Cuda.ToDevice(k.Dev, kSave.Host, kSave.Bytes);
             Cuda.ToDevice(x.K.Dev, poolK.Host, poolK.Bytes);
             Cuda.ToDevice(x.V.Dev, poolV.Host, poolV.Bytes);
             o.FillDevice(0xFF);
@@ -96,11 +98,15 @@ internal static unsafe class GraphCase
         Cuda.Launch(exec, c.Stream);
         Cuda.Sync(c.Stream);
         using var replay = Ctx.Fetch(o);
+        using var replayK = Ctx.Fetch(k);
+        c.Check("Graph: replay rotated keys equal eager keys bitwise", Compare.BytesEqual(eagerK, replayK));
         c.Check("Graph: replay output equals the eager step bitwise", Compare.BytesEqual(eager, replay));
         Restore();
         Cuda.Launch(exec, c.Stream);
         Cuda.Sync(c.Stream);
         using var replay2 = Ctx.Fetch(o);
+        using var replayK2 = Ctx.Fetch(k);
+        c.Check("Graph: second replay rotated keys equal eager keys bitwise", Compare.BytesEqual(eagerK, replayK2));
         c.Check("Graph: second replay (state restored) equals the first", Compare.BytesEqual(replay, replay2));
         Cuda.Destroy(graph, exec);
     }
