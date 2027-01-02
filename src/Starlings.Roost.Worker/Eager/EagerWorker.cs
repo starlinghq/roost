@@ -135,6 +135,7 @@ public sealed unsafe class EagerWorker : IDisposable
         {
             _download = _allocator.AllocatePinned((long)Limits.MaxSelected * model.VocabSize * sizeof(float), "logits download");
         }
+
         long total = 0;
         var offsets = new long[model.StateSlots.Count];
         for (int i = 0; i < offsets.Length; i++)
@@ -269,7 +270,8 @@ public sealed unsafe class EagerWorker : IDisposable
         {
             CudaOps.Argmax(new ArgmaxArgs
             {
-                Logits = logits,
+                // IEagerModel.Logits may carry the model's declared type. LmHead always writes float32.
+                Logits = logits with { Dtype = DType.F32 },
                 Ids = _tokenIds.Span(DType.I32, selected),
                 Rows = selected,
                 Vocab = _model.VocabSize,
