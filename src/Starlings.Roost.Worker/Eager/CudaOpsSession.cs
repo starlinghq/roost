@@ -98,7 +98,7 @@ public sealed unsafe class CudaOpsSession : IDisposable
         // Only SM86 has been verified against recurrent AOT. Older libraries can lack this registration.
         if (sm == 86)
         {
-            RecurrentPrefillVariant = registry.Find(new KernelRequirement
+            NativeRecurrentVariant = registry.Find(new KernelRequirement
             {
                 Op = OpId.GatedDeltaRule,
                 Sm = sm,
@@ -113,7 +113,7 @@ public sealed unsafe class CudaOpsSession : IDisposable
 
     internal string? ArgmaxVariant { get; }
 
-    internal string? RecurrentPrefillVariant { get; }
+    internal string? NativeRecurrentVariant { get; }
 
     internal bool UseChunkedGdnPrefill { get; init; }
 

@@ -1,6 +1,6 @@
 // CUDA recurrent GatedDeltaRule for the 16 x 128 BF16 specialization. Keep the FP32 state in registers
 // for the entire sequence. Different blocks own disjoint columns of a head, including the final slot write.
-// The reduction trees and rounding points below match the recurrent AOT variant used for decode.
+// The reduction trees and rounding points below match the recurrent AOT variant.
 #pragma once
 
 #include <cuda_pipeline.h>
@@ -172,6 +172,91 @@ __global__ void Update(const float4* __restrict__ packed, float* __restrict__ po
   }
 }
 
+// One warp for eight adjacent columns. A pair of lanes handles each row, keeping the FP32 pool
+// transfers aligned and the reduction order identical to the prefill kernel. Only for a single
+// token with disjoint output. The general Pack/Update pair also supports aliased input views.
+__device__ __forceinline__ float DecodeDot(const float* x, const float* state) {
+  const float4 lo = {x[0], x[1], x[2], x[3]};
+  const float4 hi = {x[4], x[5], x[6], x[7]};
+  float sum = __fadd_rn(Dot4(lo, state), Dot4(hi, state + 4));
+#pragma unroll
+  for (int d = 16; d > 1; d >>= 1) {
+    sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, d));
+  }
+  return sum;
+}
+
+__global__ void Decode(const Bf16* q, const Bf16* k, const Bf16* v, const float* g, const Bf16* beta,
+                       float4* pool, Bf16* output, const int32_t* slots, const int32_t* cu, int64_t pool_size,
+                       bool initial, float scale) {
+  const int h = blockIdx.y, lane = threadIdx.x;
+  const int col = blockIdx.x * 8 + (lane % 2) * 4;
+  const int slot = slots[0];
+  if (cu[0] != 0 || cu[1] != 1 || slot >= pool_size) {
+    return;
+  }
+  const int offset = (h * kDim * kDim + (lane / 2) * kDim + col) / 4;
+  float4* state = pool + (slot >= 0 ? slot * (kStateElems / 4) : 0) + offset;
+  float4 values[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    values[i] = initial && slot >= 0 ? state[i * 16 * kDim / 4] : float4{};
+  }
+  q += h * kDim;
+  k += h * kDim;
+  const float nq = Norm(q + lane * 4), nk = Norm(k + lane * 4);
+  float decay;
+  asm("ex2.approx.f32 %0, %1;" : "=f"(decay) : "f"(__fmul_rn(g[h], 1.4426950408889634f)));
+
+  float query[8], key[8], a[4][8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int row = lane / 2 + i * 16;
+    key[i] = Divide(__bfloat162float(k[row]), nk);
+    query[i] = __fmul_rn(Divide(__bfloat162float(q[row]), nq), scale);
+    a[0][i] = __fmul_rn(values[i].x, decay);
+    a[1][i] = __fmul_rn(values[i].y, decay);
+    a[2][i] = __fmul_rn(values[i].z, decay);
+    a[3][i] = __fmul_rn(values[i].w, decay);
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float value = __bfloat162float(v[h * kDim + col + j]);
+    const float delta = __fmul_rn(__bfloat162float(beta[h]), __fsub_rn(value, DecodeDot(key, a[j])));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      a[j][i] = __fmaf_rn(key[i], delta, a[j][i]);
+    }
+    const float y = DecodeDot(query, a[j]);
+    if (lane < 2) {
+      output[h * kDim + col + j] = __float2bfloat16_rn(y);
+    }
+  }
+  if (slot >= 0) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      state[i * 16 * kDim / 4] = make_float4(a[0][i], a[1][i], a[2][i], a[3][i]);
+    }
+  }
+}
+
+// A warp can write before another block reads its query, key or gates. Keep the two-pass path
+// when output overlaps any of these inputs. Check the first row alone for a one-token call.
+bool CanDecode(const RoostGatedDeltaRuleParams& p) {
+  if (p.batch != 1 || p.tokens != 1) {
+    return false;
+  }
+  const auto dst = reinterpret_cast<uintptr_t>(p.output.address);
+  auto separate = [dst](const void* input, uint64_t bytes) {
+    const auto src = reinterpret_cast<uintptr_t>(input);
+    return src < dst ? dst - src >= bytes : src - dst >= kRow * sizeof(Bf16);
+  };
+  return separate(p.q.address, kRow * sizeof(Bf16)) && separate(p.k.address, kRow * sizeof(Bf16)) &&
+         separate(p.v.address, kRow * sizeof(Bf16)) && separate(p.g.address, kHeads * sizeof(float)) &&
+         separate(p.beta.address, kHeads * sizeof(Bf16)) && separate(p.state_slots.address, sizeof(int32_t)) &&
+         separate(p.cu_seqlens.address, 2 * sizeof(int32_t));
+}
+
 constexpr uint64_t Bytes(uint64_t tokens) { return tokens * kHeads * kVectors * sizeof(float4); }
 
 }  // namespace roost_gdn_op::recurrent
@@ -198,6 +283,15 @@ extern "C" RoostStatus roost_gdn_cuda_run(RoostContext* ctx, const void* params,
   }
   auto* packed = static_cast<float4*>(ws->device);
   const auto s = static_cast<cudaStream_t>(stream);
+  if (CanDecode(p)) {
+    Decode<<<dim3(kDim / 8, kHeads), 32, 0, s>>>(
+        static_cast<const Bf16*>(p.q.address), static_cast<const Bf16*>(p.k.address), static_cast<const Bf16*>(p.v.address),
+        static_cast<const float*>(p.g.address), static_cast<const Bf16*>(p.beta.address), static_cast<float4*>(p.state.address),
+        static_cast<Bf16*>(p.output.address), static_cast<const int32_t*>(p.state_slots.address),
+        static_cast<const int32_t*>(p.cu_seqlens.address), p.state.length / kStateElems, p.use_initial_state != 0, Scale(p));
+    ROOST_CHECK_CUDA(cudaGetLastError());
+    return ROOST_STATUS_OK;
+  }
   constexpr int warps = kThreads / 32;
   Pack<<<dim3((p.tokens + warps - 1) / warps, kHeads), kThreads, 0, s>>>(
       static_cast<const Bf16*>(p.q.address), static_cast<const Bf16*>(p.k.address), static_cast<const Bf16*>(p.v.address),

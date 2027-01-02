@@ -46,6 +46,8 @@ internal static unsafe class GdnCases
         if (native is { } cuda)
         {
             r.Check(cuda.ParamsStructSize == x.ParamsStructSize && cuda.Flags == x.Flags, "gdn/cuda/abi", "same params and flags as recurrent AOT");
+            CompareRecurrent(lib, r, stream, x, cuda, [1], strided: true, init: true, scale: 0);
+            CompareRecurrent(lib, r, stream, x, cuda, [1], strided: false, init: false, scale: 0.125f);
             CompareRecurrent(lib, r, stream, x, cuda, [4097], strided: true, init: true, scale: 0);
             CompareRecurrent(lib, r, stream, x, cuda, [3, 4, 0, 5, 64, 513], strided: false, init: false, scale: 0.125f);
             Case(lib, r, stream, cuda, "cuda/packed, strided, strong decay", [17, 0, 64, 1], strided: true, init: true, decay: 2.5, seed: 35);
@@ -86,6 +88,7 @@ internal static unsafe class GdnCases
         var x = recurrent.Value;
         if (lib.Find("gated-delta-rule-recurrent-cuda") is { } cuda)
         {
+            CompareRecurrent(lib, r, stream, x, cuda, [1], strided: false, init: true, scale: 0);
             CompareRecurrent(lib, r, stream, x, cuda, [1, 0, 65, 256], strided: true, init: true, scale: 0);
         }
 
@@ -115,7 +118,7 @@ internal static unsafe class GdnCases
         Execute(lib, cuda, p, stream);
         bool outputs = d.Output.FromDevice().AsSpan().SequenceEqual(expected);
         bool states = d.Pool.FromDevice().AsSpan().SequenceEqual(state);
-        r.Check(outputs && states, $"gdn/cuda-vs-aot/{d.Tokens}", $"bitwise output={outputs}, all state slots={states}");
+        r.Check(outputs && states, $"gdn/cuda-vs-aot/{d.Tokens}/strided={strided}/init={init}", $"bitwise output={outputs}, all state slots={states}");
     }
 
     // One row of the fused projection is dense despite its stride. Force staging with an unaligned

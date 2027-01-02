@@ -37,10 +37,11 @@ public readonly unsafe partial struct CudaOps
             L2NormQk = a.L2NormQk ? 1u : 0u,
             Scale = a.Scale,
         };
-        // The native recurrent kernel packs each token into 20,992 bytes of scratch. Keep AOT for
-        // short continuations, decode, packed batches and lengths outside the verified prefill range.
-        string recurrent = a.Batch == 1 && a.Tokens is >= 32 and <= 16384 && a.DType == DType.BF16
-            ? s.RecurrentPrefillVariant ?? RecurrentVariant
+        // A single token can update the state directly. Keep the opt-in chunked path paired with
+        // AOT decode, and bound native prefill scratch to the verified range (20,992 bytes per token).
+        bool direct = a.Tokens == 1 && !s.UseChunkedGdnPrefill;
+        string recurrent = a.Batch == 1 && a.DType == DType.BF16 && (direct || a.Tokens is >= 32 and <= 16384)
+            ? s.NativeRecurrentVariant ?? RecurrentVariant
             : RecurrentVariant;
         var kernel = s.Kernel(OpId.GatedDeltaRule, a.DType, preferred: table != 0 ? ChunkVariant : recurrent);
 
