@@ -11,7 +11,6 @@ using Bf16 = __nv_bfloat16;
 constexpr int kVectors = 82;  // 32 key, 32 query, 16 value, one decay/beta and one pad to a 32-byte boundary
 // On SM86 four lanes own a column. Each lane holds four of the original 16 partial sums,
 // so two reduction levels stay in registers. Other architectures keep the 16-lane layout.
-constexpr int kSteps = ROOST_SM == 86 ? 16 : 4;
 constexpr int kThreads = 128;
 constexpr int kLanes = ROOST_SM == 86 ? 4 : 16;
 constexpr int kColumns = ROOST_SM == 86 ? 1 : 4;
@@ -111,9 +110,9 @@ __device__ __forceinline__ float Dot(const Part* x, const float* a) {
   return sum[0];
 }
 
+template <int kSteps>
 __device__ __forceinline__ void Prefetch(float4* dst, const float4* src, int start, int count) {
-  // A full stage needs no per-vector bounds check. A short or empty final copy still
-  // commits one group so wait_prior(1) always waits for the current stage.
+  // A full stage needs no per-vector bounds check. Commit one group even for an empty tail.
   if (ROOST_SM == 86 && start <= count - kSteps) {
 #pragma unroll
     for (int i = threadIdx.x; i < kSteps * kVectors; i += kThreads) {
@@ -133,6 +132,7 @@ __device__ __forceinline__ void Prefetch(float4* dst, const float4* src, int sta
 
 // Give the SM86 compiler room to keep several dependent updates in flight. The second
 // launch bound guides register allocation. Shared memory still limits resident blocks.
+template <int kSteps>
 __global__ void
 #if ROOST_SM == 86
 __launch_bounds__(kThreads, 3)
@@ -165,7 +165,8 @@ Update(const float4* __restrict__ packed, float* __restrict__ pool, Bf16* __rest
   packed += (uint64_t{blockIdx.y} * n + start) * kVectors;
   output += static_cast<uint64_t>(start) * kRow + h * kDim + col;
   __shared__ float4 stage[2][kSteps * kVectors];
-  Prefetch(stage[0], packed, 0, count);
+  static_assert(sizeof(stage) <= 48 * 1024);
+  Prefetch<kSteps>(stage[0], packed, 0, count);
   auto advance = [&](int base, int side, int step) {
     const int t = base + step;
     const float4* row = stage[side] + step * kVectors;
@@ -207,14 +208,24 @@ Update(const float4* __restrict__ packed, float* __restrict__ pool, Bf16* __rest
   int base = 0;
   for (; base <= count - kSteps; base += kSteps) {
     const int side = (base / kSteps) % 2;
-    Prefetch(stage[1 - side], packed, base + kSteps, count);
-    __pipeline_wait_prior(1);
-    __syncthreads();
+    if constexpr (ROOST_SM == 86) {
+      // Only the current copy is outstanding. One barrier makes its rows visible to all
+      // warps and finishes all reads of the opposite stage before we reuse that storage.
+      __pipeline_wait_prior(0);
+      __syncthreads();
+      Prefetch<kSteps>(stage[1 - side], packed, base + kSteps, count);
+    } else {
+      Prefetch<kSteps>(stage[1 - side], packed, base + kSteps, count);
+      __pipeline_wait_prior(1);
+      __syncthreads();
+    }
 #pragma unroll
     for (int step = 0; step < kSteps; ++step) {
       advance(base, side, step);
     }
-    __syncthreads();  // every warp has consumed this stage before the next copy can overwrite it
+    if constexpr (ROOST_SM != 86) {
+      __syncthreads();  // the next iteration starts with a copy into this stage
+    }
   }
   if (base < count) {
     __pipeline_wait_prior(0);
@@ -233,6 +244,14 @@ Update(const float4* __restrict__ packed, float* __restrict__ pool, Bf16* __rest
       }
     }
   }
+}
+
+template <int kSteps>
+void LaunchUpdate(const RoostGatedDeltaRuleParams& p, const float4* packed, cudaStream_t s) {
+  Update<kSteps><<<dim3(p.batch * kBlocks, kHeads), kThreads, 0, s>>>(
+      packed, static_cast<float*>(p.state.address), static_cast<Bf16*>(p.output.address),
+      static_cast<const int32_t*>(p.state_slots.address), static_cast<const int32_t*>(p.cu_seqlens.address),
+      p.tokens, p.state.length / kStateElems, p.use_initial_state != 0);
 }
 
 // One warp for eight adjacent columns. A pair of lanes handles each row, keeping the FP32 pool
@@ -361,10 +380,17 @@ extern "C" RoostStatus roost_gdn_cuda_run(RoostContext* ctx, const void* params,
       static_cast<const float*>(p.g.address), static_cast<const Bf16*>(p.beta.address), packed, p.tokens,
       Stride(p.q_stride, kRow), Stride(p.k_stride, kRow), Stride(p.v_stride, kRow), Scale(p));
   ROOST_CHECK_CUDA(cudaGetLastError());
-  Update<<<dim3(p.batch * kBlocks, kHeads), kThreads, 0, s>>>(
-      packed, static_cast<float*>(p.state.address), static_cast<Bf16*>(p.output.address),
-      static_cast<const int32_t*>(p.state_slots.address), static_cast<const int32_t*>(p.cu_seqlens.address),
-      p.tokens, p.state.length / kStateElems, p.use_initial_state != 0);
+  // A shorter stage reduces tail work on small prefills. On long inputs, eighteen
+  // steps amortize the barrier while both buffers still fit in 48 KiB.
+  if constexpr (ROOST_SM == 86) {
+    if (p.tokens < 512) {
+      LaunchUpdate<12>(p, packed, s);
+    } else {
+      LaunchUpdate<18>(p, packed, s);
+    }
+  } else {
+    LaunchUpdate<4>(p, packed, s);
+  }
   ROOST_CHECK_CUDA(cudaGetLastError());
   return ROOST_STATUS_OK;
 }

@@ -55,6 +55,10 @@ internal static unsafe class GdnCases
             CompareRecurrent(lib, r, stream, x, cuda, [31, 32, 33], strided: false, init: false, scale: 0.125f);
             // Check both shared buffers after reuse, including a partial final stage and an empty sequence.
             CompareRecurrent(lib, r, stream, x, cuda, [47, 48, 49, 0, 63, 64, 65], strided: true, init: true, scale: 0.125f);
+            // Check both SM86 staging depths around the 512-token launch threshold.
+            CompareRecurrent(lib, r, stream, x, cuda, [35, 36, 37, 0, 47, 48, 49, 259], strided: true, init: true, scale: 0);
+            CompareRecurrent(lib, r, stream, x, cuda, [53, 54, 55, 0, 71, 72, 73, 134], strided: true, init: true, scale: 0);
+            CompareRecurrent(lib, r, stream, x, cuda, [17, 18, 19, 35, 36, 37, 351], strided: false, init: false, scale: 0.125f, oddValueStride: true);
             CompareRecurrent(lib, r, stream, x, cuda, [15, 16, 17, 31, 32, 33], strided: false, init: false, scale: 0, oddValueStride: true);
             CompareRecurrent(lib, r, stream, x, cuda, [4097], strided: true, init: true, scale: 0);
             CompareRecurrent(lib, r, stream, x, cuda, [3, 4, 0, 5, 64, 513], strided: false, init: false, scale: 0.125f);
