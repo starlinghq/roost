@@ -86,9 +86,13 @@ The client owns the check. For example, given a function `post(body)` that raise
 ```python
 import json
 
-options = dict(model="qwen4-35b-a3b-abliterated", temperature=0, max_tokens=1024,
-               chat_template_kwargs={"enable_thinking": True},
-               response_format={"type": "json_object"})
+options = dict(
+    model="qwen4-35b-a3b-abliterated",
+    temperature=0,
+    max_tokens=1024,
+    chat_template_kwargs={"enable_thinking": True},
+    response_format={"type": "json_object"},
+)
 question = "Apply a 12% discount to 12500 cents. Return the final integer cents in total."
 reply = post(dict(options, messages=[{"role": "user", "content": question}], roost_feedback=True))
 expected = 12500 * 88 // 100
@@ -99,8 +103,9 @@ for attempt in range(2):
     if attempt or not reply.get("roost_feedback"):
         raise ValueError("Unverified total")
     feedback = "The total failed the discount check. Keep 88% of the original cents and return the full object."
-    reply = post(dict(options, messages=[{"role": "user", "content": feedback}],
-                      roost_feedback=reply["roost_feedback"]))
+    reply = post(
+        dict(options, messages=[{"role": "user", "content": feedback}], roost_feedback=reply["roost_feedback"])
+    )
 ```
 
 Send only the new user message and repeat the model, response format and generation options. The worker keeps the accepted attention and recurrent state, including prior reasoning. It processes the end of the last turn, new feedback and format instructions with a fresh grammar. The correction gets a separate output budget capped by the remaining 16,384-token context. Its usage includes the cached prefix in `prompt_tokens` and reports that count in `prompt_tokens_details.cached_tokens`. The first request retains the normal strict format retry. The correction has one attempt and returns no new ticket.
